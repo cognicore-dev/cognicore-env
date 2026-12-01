@@ -30,7 +30,7 @@ jobs:
       # the step: at job level the "scan" check run still shows as failed.
       # The scanner exits non-zero on any medium+ finding, and the action has
       # no input that disables that.
-      - uses: trustabl/trustabl-action@d97575c864814bf4965fa2c72c044224d372723a # v0.4.3
+      - uses: trustabl/trustabl-action@2fe0a0b7d4459be17c26615adc65e5542500aeda # v0.5.0
         continue-on-error: true
         with:
           version: v0.1.6
@@ -54,7 +54,7 @@ jobs:
               json.dump(sarif, f)
           EOF
       # Fork PRs get a read-only token and cannot upload; that must not fail the job.
-      - uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         if: hashFiles('trustabl.sarif') != ''
         continue-on-error: true
         with:
