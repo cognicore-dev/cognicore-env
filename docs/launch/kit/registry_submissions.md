@@ -5,12 +5,12 @@
 `server.json` currently lists only the hosted server. At the next release, add the local package so registry clients can run it locally. This is a proposed change, not yet applied; bump the version with the release:
 
 ```json
-"version": "0.12.0",
+"version": "0.13.0",
 "packages": [
   {
     "registryType": "pypi",
     "identifier": "cognicore-env",
-    "version": "0.12.0",
+    "version": "0.13.0",
     "runtimeHint": "uvx",
     "transport": { "type": "stdio" },
     "environmentVariables": [
@@ -20,13 +20,13 @@
 ]
 ```
 
-Update `description` too: "Memory that moves between agents (Claude Code, Codex, any MCP client). Local, rule-based capture, ~450-token briefs." Publish with the registry's `mcp-publisher` after the PyPI release.
+Update `description` too: "Memory that moves between agents (Claude Code, Codex, any MCP client). Local, rule-based capture, ~450-token briefs." Publish with the registry's `mcp-publisher` after the PyPI release. Check first how registry clients start it: the package's MCP executable is `cognicore-mcp` and needs the `[mcp]` extra, so a plain `uvx cognicore-env` won't work.
 
 ## Smithery and Glama
 
 - **Name:** CogniCore
 - **Short:** Memory that moves between agents: local, automatic, about 450-token briefs.
-- **Install (stdio):** `uvx --from "cognicore-env[mcp]" cognicore-mcp`, with env `COGNICORE_TOOLSETS=memory,session`
+- **Install (stdio):** `uvx --from "cognicore-env[mcp]==0.13.0" cognicore-mcp`, with env `COGNICORE_TOOLSETS=memory,session`
 - **Tags:** memory, context, claude-code, codex, sessions, handoff
 
 ## Claude Code plugin directory

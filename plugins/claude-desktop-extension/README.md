@@ -20,7 +20,8 @@ This is a Model Context Protocol (MCP) server. You can install it in Claude Desk
     "cognicore-memory": {
       "command": "uvx",
       "args": [
-        "cognicore-env[extension]",
+        "--from",
+        "cognicore-env[extension]==0.13.0",
         "cognicore-extension"
       ]
     }
