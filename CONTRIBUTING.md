@@ -551,6 +551,7 @@ Releases are managed by maintainers. Here's the process for reference:
    [project]
    version = "0.9.5"
    ```
+   Bump the same version in `cognicore/__init__.py` (`__version__`), `server.json`, and every pinned `==x.y.z` install command in the docs (`README.md`, `docs/claude-desktop-extension.md`, `plugins/claude-desktop-extension/README.md`, `docs/launch/kit/registry_submissions.md`). `tests/test_version_consistency.py` fails until they all match.
 
 2. **Update `CHANGELOG.md`** with all changes under a new version heading, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 
