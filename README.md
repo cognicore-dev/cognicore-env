@@ -27,6 +27,18 @@ cognicore install
 
 If you use uv, install the CLI with `uv tool install "cognicore-env[mcp]"`. Use `cognicore install --agent codex` to set up just Codex, or `cognicore install --dry-run` to preview the installer. [Claude Code marketplace setup and hook configuration](plugins/cognicore/README.md).
 
+**Only want the MCP tools in Claude Code?** Skip the hooks and add the server with one command. You get the memory tools but not automatic capture and resume. Don't run this as well as `cognicore install`, which already registers the server.
+
+```bash
+# Local server: memory stays on this machine (needs uv)
+claude mcp add cognicore -- uvx --from "cognicore-env[mcp]==0.13.0" cognicore-mcp
+
+# Hosted server: shared with claude.ai, Desktop and mobile (sign in with GitHub)
+claude mcp add --transport http cognicore https://mcp.cognicoree.tech/mcp/stream
+```
+
+For Cursor, VS Code, Cline and Windsurf, see [Other MCP clients](#other-mcp-clients).
+
 [![Demo showing a Claude Code session handing off work to Codex](docs/launch/kit/cognicore-demo.gif)](docs/launch/kit/cognicore-demo.mp4)
 
 ## How it works
@@ -36,6 +48,18 @@ If you use uv, install the CLI with `uv tool install "cognicore-env[mcp]"`. Use 
 3. **Recall.** The agent can use `cognicore_recall` to look up details left out of the brief.
 
 Local session memory lives in SQLite under `~/.cognicore/mcp`. Capture uses conversation text and edited file paths, and redacts detected secrets before saving. Open the read-only session viewer with `python -m cognicore.memory.viewer` from a Python environment where CogniCore is installed. [Storage, capture, and configuration](plugins/cognicore/README.md).
+
+### What CogniCore stores and where it sends it
+
+| You use | Stored | Sent off your machine |
+| --- | --- | --- |
+| The local plugin or `cognicore-mcp` (default) | Session handoffs in SQLite under `~/.cognicore/mcp`: goal, state, open tasks, decisions, facts, exact values and the paths of edited files. Never tool output, file contents or the model's thinking. | Nothing. |
+| `cognicore login` (optional sync) | The same, plus a copy in your hosted account | The redacted handoff and the project folder's path, to `https://mcp.cognicoree.tech`. Never the transcript. `cognicore logout` stops it. |
+| The hosted connector (`/mcp/stream`) | What you ask it to remember, in your account | Everything sent to the connector goes to `https://mcp.cognicoree.tech`. Sign-in gives it only your GitHub user ID and username, or your Google account ID. |
+| `COGNICORE_AI_COMPRESS=auto` (optional, off by default) | An AI summary added to long handoffs | The handoff, to Anthropic's API, with your own Anthropic credentials |
+| `cognicore history sync enable --consent` (optional) | Your imported ChatGPT archive | A copy of that archive, to your hosted account |
+
+Secrets detected in a handoff are redacted before it's saved or sent. `.cognicore/context.md` is never uploaded; it reaches other people only if you commit and push it. Full details for the hosted service are in [PRIVACY.md](PRIVACY.md).
 
 CogniCore groups sessions by Git repository, including its subfolders and linked worktrees. Outside a repository, it uses the folder where the session started. A repository rooted in your home directory is ignored.
 
@@ -70,7 +94,7 @@ To sync your stored archive across devices, run `cognicore history sync enable -
 | --- | --- | --- |
 | Claude Code or Codex | [Install the hooks](#quickstart) | Automatic capture and resume using a shared local store |
 | Claude on web, desktop, or mobile | [Set up the hosted connector](#optional-hosted-sync) | Access hosted memory through the connector |
-| Another MCP client | [Configure the local server](#local-mcp) or add the hosted endpoint | Use the memory tools from your client |
+| Cursor, VS Code, Cline, Windsurf or another MCP client | [Copy the config for your client](#other-mcp-clients) | Use the memory tools from your client |
 | Your own Python agent | [Install the SDK](#python-sdk) | Store and retrieve memory directly in your code |
 
 ### Optional hosted sync
@@ -79,22 +103,83 @@ Add `https://mcp.cognicoree.tech/mcp/stream` as a custom MCP connector in a comp
 
 Use `cognicore sync status` to check your connection and `cognicore sync` to sync manually. [Hosted MCP and self-hosting guide](docs/remote-mcp-server.md).
 
-### Local MCP
+### Other MCP clients
 
-For clients that accept a stdio MCP configuration, add this entry with `uvx` available on your PATH:
+Each client names its config fields differently, so copy the block for yours. Every block runs the **local** server, which keeps memory on your machine and needs [uv](https://docs.astral.sh/uv/) on your PATH. To use the **hosted** server instead, replace the `command` and `args` with the hosted entry shown under each block.
+
+<details>
+<summary><b>Cursor</b>: <code>~/.cursor/mcp.json</code>, or <code>.cursor/mcp.json</code> in a project</summary>
 
 ```json
 {
   "mcpServers": {
     "cognicore": {
       "command": "uvx",
-      "args": ["--from", "cognicore-env[mcp]", "cognicore-mcp"]
+      "args": ["--from", "cognicore-env[mcp]==0.13.0", "cognicore-mcp"]
     }
   }
 }
 ```
 
-The [hosted MCP tool reference](docs/mcp-tools.md) lists the tools available through the hosted connector and their side effects.
+Hosted: `"cognicore": { "url": "https://mcp.cognicoree.tech/mcp/stream" }`
+</details>
+
+<details>
+<summary><b>VS Code</b>: <code>.vscode/mcp.json</code> in a project, or run <b>MCP: Open User Configuration</b></summary>
+
+VS Code uses `servers`, not `mcpServers`, and needs a `type`.
+
+```json
+{
+  "servers": {
+    "cognicore": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["--from", "cognicore-env[mcp]==0.13.0", "cognicore-mcp"]
+    }
+  }
+}
+```
+
+Hosted: `"cognicore": { "type": "http", "url": "https://mcp.cognicoree.tech/mcp/stream" }`
+</details>
+
+<details>
+<summary><b>Cline</b>: MCP Servers → Configure → <code>cline_mcp_settings.json</code></summary>
+
+```json
+{
+  "mcpServers": {
+    "cognicore": {
+      "command": "uvx",
+      "args": ["--from", "cognicore-env[mcp]==0.13.0", "cognicore-mcp"],
+      "disabled": false
+    }
+  }
+}
+```
+
+Hosted: `"cognicore": { "type": "streamableHttp", "url": "https://mcp.cognicoree.tech/mcp/stream" }`
+</details>
+
+<details>
+<summary><b>Windsurf</b>: <code>~/.codeium/windsurf/mcp_config.json</code></summary>
+
+```json
+{
+  "mcpServers": {
+    "cognicore": {
+      "command": "uvx",
+      "args": ["--from", "cognicore-env[mcp]==0.13.0", "cognicore-mcp"]
+    }
+  }
+}
+```
+
+Hosted: Windsurf calls the field `serverUrl`, so use `"cognicore": { "serverUrl": "https://mcp.cognicoree.tech/mcp/stream" }`
+</details>
+
+For any other client that takes a stdio config, use the Cursor block. To expose fewer tools, add `"env": { "COGNICORE_TOOLSETS": "memory,session,project" }` to the entry. The [hosted MCP tool reference](docs/mcp-tools.md) lists the tools available through the hosted connector and their side effects.
 
 ## Python SDK
 
