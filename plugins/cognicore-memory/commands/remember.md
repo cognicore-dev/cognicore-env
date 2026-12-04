@@ -8,7 +8,7 @@ Store the given text into CogniCore persistent memory using `cognicore_remember`
 
 Parse the input as follows:
 - The main text is everything before any `--` flags.
-- `--category` sets the category (default: "general").
+- `--category` sets the category (default: chosen automatically from the text).
 - `--scope` sets the scope: "user" (personal preference, default) or "project" (codebase-specific).
 
 After storing, confirm the memory was saved with its ID and a one-sentence summary.
