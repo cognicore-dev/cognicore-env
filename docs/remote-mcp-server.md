@@ -2,7 +2,9 @@
 
 `cognicore/connectors/remote.py` is the hosted MCP server behind the CogniCore Claude connector and the `cognicore-memory` plugin. Users sign in with Google or GitHub, and each account gets its own memory database.
 
-This page covers sign-in, configuration and deployment. For what the server's 31 tools do, see [the tool reference](mcp-tools.md).
+This page covers sign-in, configuration and deployment. For what the server's tools do (10 by default, more in opt-in groups), see [the tool reference](mcp-tools.md).
+
+The server stores only what a tool call passes it. No tool accepts the conversation or its transcript, and nothing is saved unless a tool that writes is called.
 
 ## How sign-in works
 
@@ -76,7 +78,7 @@ Roles: owner, editor, viewer. Each team's memory is its own database (`team_<has
 | `COGNICORE_VISION_WHEN` | No | `little_text` (default): describe an image only when OCR found under 200 characters. `always`: describe every image. |
 | `ANTHROPIC_API_KEY` | With vision | API key for `COGNICORE_VISION_PROVIDER=anthropic`. |
 | `COGNICORE_EXTRA_REDIRECT_URIS` | No | Comma-separated extra OAuth redirect URIs accepted at `/register`, on top of Claude's callbacks and RFC 8252 loopback. Add one per MCP client that needs to register dynamically — e.g. `https://connect.smithery.ai/oauth/callback` for Smithery. |
-| `COGNICORE_TOOLSETS` | No | Comma-separated tool groups to offer (`memory`, `session`, `experience`, `commerce`, `figma`, `elevenlabs`, `teams`) or `all`. Default: every group except the opt-in `teams`. |
+| `COGNICORE_TOOLSETS` | No | Comma-separated tool groups to offer (`memory`, `session`, `documents`, `experience`, `figma`, `elevenlabs`, `teams`) or `all`. Default: `memory,session,documents`; the others are opt-in. The marketplace is not registered and cannot be turned on here. |
 | `COGNICORE_RATE_LIMIT_USER` | No | Requests per minute per signed-in user. Default `120`; `0` turns it off. |
 | `COGNICORE_RATE_LIMIT_IP` | No | Requests per minute per IP address for requests without a valid token (sign-in steps, scans). Default `120`; `0` turns it off. Signed-in users are never limited per IP, because Claude and ChatGPT share IP ranges. |
 
