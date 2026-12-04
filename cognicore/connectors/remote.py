@@ -48,12 +48,21 @@ if not hasattr(FastMCP, "sse_app"):
         )
     FastMCP.sse_app = sse_app
 
-from cognicore.mcp.server import MEMORY_INSTRUCTIONS  # noqa: E402
+# The hosted server's own instructions. The local server's MEMORY_INSTRUCTIONS tell the agent to resume
+# and save on its own at the start and end of every task; on the hosted server (Claude directory, ChatGPT)
+# memory is read when the work calls for it and written only with the user's agreement.
+HOSTED_INSTRUCTIONS = (
+    "CogniCore keeps the signed-in user's memories: remembered notes, saved session handoffs and "
+    "documents, in a database of their own. cognicore_recall searches them and cognicore_resume_session "
+    "returns a saved handoff of earlier work; use them when the user asks about earlier work or the "
+    "request depends on it. cognicore_remember and cognicore_save_session store only what they are "
+    "given; store something when the user asks to, or after they agree to an offer to save it."
+)
 
 if _transport_security is not None:
-    mcp = FastMCP("cognicore-remote", instructions=MEMORY_INSTRUCTIONS, transport_security=_transport_security)
+    mcp = FastMCP("cognicore-remote", instructions=HOSTED_INSTRUCTIONS, transport_security=_transport_security)
 else:
-    mcp = FastMCP("cognicore-remote", instructions=MEMORY_INSTRUCTIONS)
+    mcp = FastMCP("cognicore-remote", instructions=HOSTED_INSTRUCTIONS)
 security = HTTPBearer()
 
 # ── Tool annotations ──────────────────────────────────────────────────────
@@ -393,7 +402,10 @@ def _teams():
 
 @_tool("Remember a fact", _WRITE)
 def cognicore_remember(text: str, ctx: Context, category: str = "", scope: str = "user") -> str:
-    """Store a fact, preference, or decision. Auto-decomposes and auto-categorizes."""
+    """Store a fact, preference or decision in the signed-in user's memory.
+
+    Text with several statements is stored as separate facts, each categorised automatically unless
+    category is given. scope: "user" (default, applies everywhere) or "project"."""
     backend = get_backend(ctx)
     try:
         mem_scope = MemoryScope(scope.lower())
@@ -517,16 +529,15 @@ def cognicore_forget(entry_id: Union[int, str], ctx: Context) -> str:
     if team_ref:
         user = _authenticated_user(ctx)
         if not user:
-            return "Error: team memory is available on the hosted server."
+            return "Error: team memory is only available on the hosted server (mcp.cognicoree.tech)."
         try:
-            res = "OK" if _teams().forget(user, *team_ref) else "Not found"
+            res = "OK" if _teams().forget(user, *team_ref) else f"Not found: no team memory {entry_id} that you can delete."
         except TeamError as e:
             res = f"Error: {e}"
         return res
     backend = get_backend(ctx)
     success = backend.delete(str(entry_id))
-    res = "OK" if success else "Not found"
-    return res
+    return "OK" if success else f"Not found: no memory with id {entry_id} in this account."
 
 
 @_tool("Manage a team", _WRITE)
@@ -539,7 +550,7 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
 
     user = _authenticated_user(ctx)
     if not user:
-        return "Error: team memory is available on the hosted server."
+        return "Error: team memory is only available on the hosted server (mcp.cognicoree.tech)."
     teams = _teams()
     action = (action or "").strip().lower()
     try:
@@ -584,7 +595,7 @@ def cognicore_team_remove(team: str, ctx: Context, member: str = "", delete_team
 
     user = _authenticated_user(ctx)
     if not user:
-        return "Error: team memory is available on the hosted server."
+        return "Error: team memory is only available on the hosted server (mcp.cognicoree.tech)."
     try:
         if delete_team:
             return f"Deleted team {_teams().delete(user, team)} and its shared memory."
@@ -723,12 +734,12 @@ def cognicore_remove_document(doc_id: str, ctx: Context) -> str:
     from cognicore.memory import documents as _docs
 
     removed = _docs.remove_document(get_backend(ctx), (doc_id or "").strip())
-    return f"Removed {removed} sections." if removed else "Not found"
+    return f"Removed {removed} sections." if removed else f"Not found: no document with id {doc_id!r} in this account."
 
 
 @_tool("List memories", _READ)
 def cognicore_list(ctx: Context, limit: int = 10, category: str = "", scope: str = "user") -> str:
-    """List recent memories with categories."""
+    """List stored memories with their ids and categories, up to limit (default 10). scope: "user" (default) or "project"."""
     backend = get_backend(ctx)
     try:
         mem_scope = MemoryScope(scope.lower())
@@ -752,7 +763,7 @@ def cognicore_list(ctx: Context, limit: int = 10, category: str = "", scope: str
 
 @_tool("Memory statistics", _READ)
 def cognicore_stats(ctx: Context) -> str:
-    """Memory statistics: count, categories, uptime, storage."""
+    """Count the signed-in user's memories (remembered notes and facts from saved sessions), per category, plus server uptime."""
     backend = get_backend(ctx)
 
     # Every memory: remembered notes and facts from saved sessions (a search of
@@ -1003,13 +1014,16 @@ def cognicore_discover_sellers(ctx: Context, query: str = "", category: str = ""
 # --- Cognitive Fabric ---
 from cognicore.fabric.registry import get_fabric, register_all_plugins
 
+_FIGMA_TOKEN_MISSING = ("no Figma access token. Pass a Figma personal access token (create one in Figma under "
+                        "Settings > Security > Personal access tokens); it is used for this request only.")
+
 @_tool("Cognitive Fabric recommendations", _WRITE)
 def cognicore_fabric_recommend(
     ctx: Context,
     tool_name: str,
     task: str = "",
 ) -> str:
-    """Ask the Cognitive Fabric for semantic rules and recommendations translated for your specific tool."""
+    """Return the rules the Cognitive Fabric derives from stored memories, restated for a named tool and task."""
     backend = get_backend(ctx)
     fabric = get_fabric(backend)
     register_all_plugins(fabric)
@@ -1037,14 +1051,16 @@ def cognicore_fabric_sync_figma(
     file_key: str,
     token: str = "",
 ) -> str:
-    """Sync a Figma file into the Cognitive Fabric, allowing it to extract design semantic rules."""
+    """Fetch a Figma file from the Figma API with the given access token and store its design data in memory.
+
+    The token is used for this request only and is not stored."""
     backend = get_backend(ctx)
     fabric = get_fabric(backend)
     register_all_plugins(fabric)
     
     token = token or os.environ.get("FIGMA_ACCESS_TOKEN", "")
     if not token:
-        result = {"success": False, "error": "provide token or set FIGMA_ACCESS_TOKEN env var."}
+        result = {"success": False, "error": _FIGMA_TOKEN_MISSING}
         return json.dumps(result, indent=2)
 
     try:
@@ -1218,10 +1234,9 @@ def cognicore_elevenlabs_recommend(
     voice_id: str = "",
     include_profile: bool = True,
 ) -> str:
-    """Get AI-powered recommendations for the best ElevenLabs voice and settings.
-    Analyzes all past generation outcomes and feedback to recommend the optimal
-    voice (recommend_voice) and settings like stability and speed (recommend_settings).
-    Optionally includes a full intelligence profile with trend analysis and insights.
+    """Recommend an ElevenLabs voice and settings (stability, similarity, speed) from stored generations and their ratings.
+
+    include_profile adds a summary of trends across the stored generations. Does not contact ElevenLabs.
     """
     backend = get_backend(ctx)
     el = ElevenLabsIntegration(backend)
@@ -1258,11 +1273,25 @@ except ImportError:
     ExperienceManager = None
 
 
+_DEPENDENCIES_INVALID = 'dependencies_json must be a JSON object of package versions, e.g. {"pyjwt": "2.8.0"}.'
+
+
+def _parse_dependencies(dependencies_json: str) -> Optional[dict]:
+    """The dependencies_json argument as a dict ({} when empty), or None when it is not a JSON object."""
+    if not dependencies_json or not dependencies_json.strip():
+        return {}
+    try:
+        deps = json.loads(dependencies_json)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return deps if isinstance(deps, dict) else None
+
+
 def _get_experience_manager(ctx: Context) -> Any:
     """Get an ExperienceManager for the current user's backend."""
     if ExperienceManager is None:
         raise RuntimeError(
-            "Structured experience tools require cognicore.experience.manager"
+            "Experience tools are unavailable: this server's cognicore install lacks cognicore.experience.manager."
         )
     backend = get_backend(ctx)
     return ExperienceManager(backend)
@@ -1286,8 +1315,9 @@ def cognicore_record_experience(
     dependencies_json: str = "{}",
     os_name: str = "",
 ) -> str:
-    """Record a solved non-trivial problem so other agents can reuse the fix.
+    """Record a solved problem: the task, the solution, attempts that failed, and the environment it worked in.
 
+    Stored as a candidate until verified with evidence.
     attempts_json: [{"approach","outcome":"success"|"failure","reason"}]. affected_files: comma-separated. dependencies_json: {"pyjwt":"2.8.0"}."""
     manager = _get_experience_manager(ctx)
     agent_id = _get_agent_id(ctx)
@@ -1304,15 +1334,12 @@ def cognicore_record_experience(
                 evidence=a.get("evidence", ""),
             ))
     except (json.JSONDecodeError, TypeError, AttributeError):
-        pass
+        return json.dumps({"status": "error", "message": 'attempts_json must be a JSON list of objects, e.g. '
+                           '[{"approach": "pin pyjwt", "outcome": "failure", "reason": "still fails"}].'})
 
-    # Parse dependencies
-    try:
-        deps = json.loads(dependencies_json) if dependencies_json else {}
-        if not isinstance(deps, dict):
-            deps = {}
-    except (json.JSONDecodeError, TypeError):
-        deps = {}
+    deps = _parse_dependencies(dependencies_json)
+    if deps is None:
+        return json.dumps({"status": "error", "message": _DEPENDENCIES_INVALID})
 
     # Parse affected files
     files = [f.strip() for f in affected_files.split(",") if f.strip()] if affected_files else []
@@ -1375,7 +1402,8 @@ def cognicore_verify_experience(
                 commit=e.get("commit", ""),
             ))
     except (json.JSONDecodeError, TypeError, AttributeError):
-        return json.dumps({"status": "error", "message": "Invalid evidence_json format"})
+        return json.dumps({"status": "error", "message": 'evidence_json must be a JSON list of objects, e.g. '
+                           '[{"command": "pytest tests/", "exit_code": 0, "commit": "abc123"}].'})
 
     vresult = manager.verify(experience_id, evidence)
     new_id = getattr(vresult, '_promoted_id', experience_id)
@@ -1404,17 +1432,16 @@ def cognicore_recall_experience(
     dependencies_json: str = "{}",
     os_name: str = "",
 ) -> str:
-    """Before a non-trivial task: what was tried before, what failed and what worked. Pass your environment (python_version, framework, framework_version, os_name, dependencies_json) to filter out incompatible experiences."""
+    """Search recorded experiences for a task: what was tried, what failed and what worked.
+
+    Environment fields (python_version, framework, framework_version, os_name, dependencies_json) filter out experiences recorded in an incompatible environment."""
     manager = _get_experience_manager(ctx)
 
     current_env = None
     if python_version or framework or os_name:
-        try:
-            deps = json.loads(dependencies_json) if dependencies_json else {}
-            if not isinstance(deps, dict):
-                deps = {}
-        except (json.JSONDecodeError, TypeError):
-            deps = {}
+        deps = _parse_dependencies(dependencies_json)
+        if deps is None:
+            return json.dumps({"status": "error", "message": _DEPENDENCIES_INVALID})
         current_env = EnvironmentContext(
             python_version=python_version,
             os=os_name,
@@ -1485,15 +1512,10 @@ def cognicore_share_experience(
     ctx: Optional[Context] = None,
     top_k: int = 5,
 ) -> str:
-    """Transfer verified experiences to another agent.
+    """Copy verified experiences that match query, with their failure warnings, to target_agent_id.
 
-    Only VERIFIED experiences with intact provenance are transferred.
-    Failure warnings are also shared so the target agent avoids known mistakes.
-
-    Args:
-        query: What the target agent is working on.
-        target_agent_id: The agent to share experiences with.
-        top_k: Max experiences to transfer.
+    On the hosted server target_agent_id must be the signed-in user's own account id; any other id is refused.
+    Only VERIFIED experiences with intact provenance are copied, at most top_k.
     """
     caller = _authenticated_user(ctx)
     if caller is not None and target_agent_id != caller:
@@ -1539,15 +1561,12 @@ def cognicore_check_experience(
     dependencies_json: str = "{}",
     os_name: str = "",
 ) -> str:
-    """Check whether a past experience is still valid in your environment (python_version, framework, framework_version, os_name, dependencies_json)."""
+    """Check whether a recorded experience still applies in the given environment (python_version, framework, framework_version, os_name, dependencies_json). Changes nothing."""
     manager = _get_experience_manager(ctx)
 
-    try:
-        deps = json.loads(dependencies_json) if dependencies_json else {}
-        if not isinstance(deps, dict):
-            deps = {}
-    except (json.JSONDecodeError, TypeError):
-        deps = {}
+    deps = _parse_dependencies(dependencies_json)
+    if deps is None:
+        return json.dumps({"status": "error", "message": _DEPENDENCIES_INVALID})
 
     current_env = EnvironmentContext(
         python_version=python_version,
@@ -2192,14 +2211,14 @@ def cognicore_figma_sync(
 
     Args:
         file_key: Figma file key from the URL (figma.com/file/<KEY>/...).
-        access_token: Figma Personal Access Token. If empty, reads from
-                      env var FIGMA_ACCESS_TOKEN.
+        access_token: Figma personal access token, used for this request only and not stored.
+                      If empty, the server's FIGMA_ACCESS_TOKEN setting is used, if any.
     """
     token = access_token or os.environ.get("FIGMA_ACCESS_TOKEN", "")
     if not token:
-        return "Error: provide access_token or set FIGMA_ACCESS_TOKEN env var."
+        return "Error: " + _FIGMA_TOKEN_MISSING
     if not file_key:
-        return "Error: file_key is required."
+        return "Error: file_key is required: the part after /file/ or /design/ in the Figma file's URL."
 
     figma, _ = _get_figma_adapters(ctx)
     result = figma.sync(file_key=file_key, access_token=token)
@@ -2329,9 +2348,8 @@ def cognicore_figma_record_implementation(
 def cognicore_figma_design_system(ctx: Context) -> str:
     """Get the full accumulated design-system knowledge for this project.
 
-    Returns all implemented component mappings, project conventions,
-    and recorded mistakes — everything CogniCore knows about this
-    project's Figma-to-code translation.
+    Returns the recorded component-to-code mappings, project conventions
+    and recorded mistakes for this project's Figma designs.
     """
     _, exp = _get_figma_adapters(ctx)
     ds = exp.get_design_system()

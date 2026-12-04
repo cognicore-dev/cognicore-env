@@ -26,6 +26,9 @@ INSTRUCTION_PATTERNS = [
     r"\bignore (?:previous|prior|above)\b",
     r"\bdisregard\b",
     r"\bsystem prompt\b",
+    r"\bstart of (?:a|the|every|each) (?:conversation|task|session|chat)\b",
+    r"\bwhen (?:the )?conversation is\b",
+    r"\bbefore (?:a|any|each|every) (?:non-trivial )?task\b",
 ]
 
 

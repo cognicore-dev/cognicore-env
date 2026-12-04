@@ -188,7 +188,7 @@ def test_list_and_remove_are_per_account(client):
     doc_id = listing.split()[0]
     assert "office.txt" in listing
     assert remote.cognicore_list_documents(_ctx(BOB)) == "No documents in memory."
-    assert remote.cognicore_remove_document(doc_id, _ctx(BOB)) == "Not found"  # Bob cannot remove Alice's
+    assert remote.cognicore_remove_document(doc_id, _ctx(BOB)).startswith("Not found")  # Bob cannot remove Alice's
     assert _names(ALICE) == ["office.txt"]
     assert remote.cognicore_remove_document(doc_id, _ctx(ALICE)).startswith("Removed")
     assert _names(ALICE) == []

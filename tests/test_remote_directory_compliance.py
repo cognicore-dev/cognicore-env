@@ -20,6 +20,34 @@ MARKETPLACE = ("cognicore_list_for_sale", "cognicore_purchase_memory", "cognicor
                "cognicore_reputation", "cognicore_discover_sellers")
 
 
+FORBIDDEN_PHRASES = ("you must", "always call", "call this at the start")
+
+
+def test_every_tool_meets_the_directory_tool_rules():
+    """Title, read-only or destructive hint, a name of at most 64 characters, and no instructions."""
+    problems = {}
+    for name, t in TOOLS.items():
+        found = []
+        if not t.title:
+            found.append("no title")
+        if t.annotations is None or t.annotations.readOnlyHint is None or t.annotations.destructiveHint is None:
+            found.append("missing readOnlyHint/destructiveHint")
+        if len(name) > 64:
+            found.append(f"name is {len(name)} characters")
+        description = (t.description or "").lower()
+        found += [f"description says {p!r}" for p in FORBIDDEN_PHRASES if p in description]
+        if found:
+            problems[name] = found
+    assert TOOLS and not problems, problems
+
+
+def test_server_instructions_do_not_ask_for_automatic_recall_or_saving():
+    instructions = remote.mcp.instructions.lower()
+    for phrase in ("at the start of", "before you finish", "every task", "every conversation"):
+        assert phrase not in instructions, phrase
+    assert "agree" in instructions  # saving is user-approved
+
+
 def test_no_hosted_tool_accepts_a_conversation():
     takes_conversation = [
         name for name, t in TOOLS.items()
@@ -59,6 +87,22 @@ def hosted_data(tmp_path, monkeypatch):
     monkeypatch.setenv("COGNICORE_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("COGNICORE_USE_SEMANTIC", "0")
     monkeypatch.delenv("COGNICORE_DB_PATH", raising=False)
+
+
+def test_bad_json_arguments_get_a_specific_error(hosted_data):
+    ctx = _ctx("github:3003")
+    for result in (
+        remote.cognicore_record_experience("t", "p", "s", ctx=ctx, attempts_json="not json"),
+        remote.cognicore_record_experience("t", "p", "s", ctx=ctx, dependencies_json="[1]"),
+        remote.cognicore_check_experience("x", ctx=ctx, dependencies_json="nope"),
+        remote.cognicore_verify_experience("x", ctx=ctx, evidence_json="{"),
+    ):
+        error = json.loads(result)
+        assert error["status"] == "error" and "e.g." in error["message"], result
+
+
+def test_not_found_names_the_id(hosted_data):
+    assert "12345" in remote.cognicore_forget("12345", _ctx("github:3003"))
 
 
 def test_save_session_with_nothing_to_save_says_what_to_pass(hosted_data):

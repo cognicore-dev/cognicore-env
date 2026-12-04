@@ -91,4 +91,4 @@ def test_fabric_sync_reports_a_rejected_token(monkeypatch):
 def test_fabric_sync_without_any_token_asks_for_one():
     result = json.loads(remote.cognicore_fabric_sync_figma(_ctx(), file_key="abc"))
     assert result["success"] is False
-    assert "FIGMA_ACCESS_TOKEN" in result["error"]
+    assert "personal access token" in result["error"]
