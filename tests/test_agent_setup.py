@@ -34,5 +34,7 @@ def test_servers_send_actionable_instructions():
 
     assert create_mcp_server().instructions == MEMORY_INSTRUCTIONS
     assert "cognicore_resume_session" in MEMORY_INSTRUCTIONS
+    # The hosted server has its own instructions: recall when the work needs it, save only with consent.
     remote = pytest.importorskip("cognicore.connectors.remote")
-    assert remote.mcp.instructions == MEMORY_INSTRUCTIONS
+    assert remote.mcp.instructions == remote.HOSTED_INSTRUCTIONS
+    assert "cognicore_recall" in remote.HOSTED_INSTRUCTIONS and "cognicore_resume_session" in remote.HOSTED_INSTRUCTIONS
