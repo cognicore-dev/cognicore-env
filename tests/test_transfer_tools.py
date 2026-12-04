@@ -1,14 +1,30 @@
-"""The MCP tools for session transfer keep their old parameters; new ones are optional."""
+"""The MCP tools for session transfer keep their old parameters; new ones are optional.
+
+The hosted server takes no conversation transcript, so its session tools have no
+``conversation`` parameter and it has no compress tool; the local server keeps both.
+"""
 import pytest
 
 OLD_PARAMS = {
-    "cognicore_save_session": {"conversation", "session_name"},
-    "cognicore_resume_session": {"query", "last_n_sessions", "include_action_items"},
-    "cognicore_compress_context": {"conversation", "keep_last_n"},
+    "local": {
+        "cognicore_save_session": {"conversation", "session_name"},
+        "cognicore_resume_session": {"query", "last_n_sessions", "include_action_items"},
+        "cognicore_compress_context": {"conversation", "keep_last_n"},
+    },
+    "remote": {
+        "cognicore_save_session": {"session_name"},
+        "cognicore_resume_session": {"query", "last_n_sessions", "include_action_items"},
+    },
 }
 NEW_OPTIONAL = {
-    "cognicore_save_session": {"agent", "goal", "current_state", "environment_json", "handoff_json", "conversation"},
-    "cognicore_resume_session": {"max_tokens", "format", "session_id", "section", "environment_json"},
+    "local": {
+        "cognicore_save_session": {"agent", "goal", "current_state", "environment_json", "handoff_json", "conversation"},
+        "cognicore_resume_session": {"max_tokens", "format", "session_id", "section", "environment_json"},
+    },
+    "remote": {
+        "cognicore_save_session": {"agent", "goal", "current_state", "environment_json", "handoff_json"},
+        "cognicore_resume_session": {"max_tokens", "format", "session_id", "section", "environment_json"},
+    },
 }
 
 
@@ -33,9 +49,9 @@ def test_mcp_tools_keep_old_parameters_and_new_ones_are_optional(server, monkeyp
 
         monkeypatch.setenv("COGNICORE_DATA_DIR", str(tmp_path))
         schemas = _schemas(asyncio.run(mcp_server.create_mcp_server().list_tools()))
-    for name, params in OLD_PARAMS.items():
+    for name, params in OLD_PARAMS[server].items():
         assert params <= set(schemas[name]["properties"]), name
-    for name, params in NEW_OPTIONAL.items():
+    for name, params in NEW_OPTIONAL[server].items():
         props, required = set(schemas[name]["properties"]), set(schemas[name].get("required", []))
         assert params <= props and not (params & required), name
 

@@ -103,42 +103,6 @@ def test_db_path_sanitization():
     assert path.endswith(f"memory_{safe_hash}.db")
 
 
-def test_apply_auto_compression():
-    from cognicore.connectors.remote import apply_auto_compression
-    from unittest.mock import MagicMock, patch
-
-    mock_ctx = MagicMock()
-
-    # Small conversation under 150,000 tokens
-    short_conv = [{"role": "user", "content": "hello world"}]
-    res = apply_auto_compression(mock_ctx, short_conv, "original response")
-    assert res == "original response"
-
-    # Large conversation over 150,000 tokens (approx 700,000 chars > 175k tokens)
-    big_text = "CogniCore has 7000+ PyPI downloads. Railway deployment is critical next step. Fixed SQLite persistence in MCP server. Matched Mem0 on all 5 metrics. 140x token reduction advantage over Mem0. " * 3000
-    long_conv = [
-        {"role": "user", "content": f"Msg {i}: {big_text}"} for i in range(10)
-    ]
-
-    mock_backend = MagicMock()
-    mock_backend.store.return_value = 42
-
-    with patch("cognicore.connectors.remote.get_backend", return_value=mock_backend):
-        out = apply_auto_compression(mock_ctx, long_conv, "Original tool output")
-        assert "Context compressed." in out
-        assert "Summary of previous discussion attached." in out
-        assert "Continue from here." in out
-        assert "Original tool output" in out
-        assert "COMPRESSED CONTEXT" in out
-        assert "Key numbers:" in out
-        assert "CogniCore has 7000+ PyPI downloads" in out
-        assert "Problems solved:" in out
-        assert "Fixed SQLite persistence in MCP server" in out
-        assert "Next steps:" in out
-        assert "Railway deployment is critical next step" in out
-        assert mock_backend.store.called
-
-
 def test_structured_summary_extraction():
     from cognicore.memory.context_preservation import compress_context
     import json

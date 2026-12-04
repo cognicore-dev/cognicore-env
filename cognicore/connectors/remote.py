@@ -254,12 +254,7 @@ from cognicore.memory.categorize import auto_categorize
 from cognicore.memory.brief_filters import agent_in_query, iso_day
 from cognicore.memory.compact_recall import compact_search
 from cognicore.memory.recall_extras import agent_sessions, literal_hits, memory_counts
-from cognicore.memory.context_preservation import (
-    TokenBudget,
-    compress_context,
-    save_session,
-    resume_session,
-)
+from cognicore.memory.context_preservation import save_session, resume_session
 from cognicore.commerce.marketplace import (
     AgentRegistry,
     TransactionLedger,
@@ -371,38 +366,6 @@ def _empty_account_note(ctx: Context | None, backend) -> str:
     )
 
 
-def apply_auto_compression(ctx: Context, conversation: Optional[list], current_response: str) -> str:
-    """Check token count and automatically compress if over 150,000 tokens."""
-    if not conversation or not isinstance(conversation, list):
-        return current_response
-        
-    total_tokens = TokenBudget.estimate_tokens(conversation)
-    
-    if total_tokens > 150_000:
-        backend = get_backend(ctx)
-        # Keep recent 20%, compress oldest 80%
-        keep_last_n = max(1, int(len(conversation) * 0.2))
-        
-        # This handles compression AND storing to SQLite (via compress_context)
-        compressed_json = compress_context(backend, conversation, keep_last_n=keep_last_n)
-        try:
-            data = json.loads(compressed_json)
-            summary = data.get("summary", compressed_json)
-        except Exception:
-            summary = compressed_json
-            
-        signal = (
-            "Context compressed. \n"
-            "Summary of previous discussion attached.\n"
-            "Continue from here.\n\n"
-            "--- COMPRESSED SUMMARY ---\n"
-            f"{summary}\n"
-            "--------------------------\n\n"
-        )
-        return signal + current_response
-        
-    return current_response
-
 import time as _time
 
 _server_start_time = _time.time()
@@ -429,7 +392,7 @@ def _teams():
 
 
 @_tool("Remember a fact", _WRITE)
-def cognicore_remember(text: str, ctx: Context, category: str = "", scope: str = "user", conversation: Optional[list] = None) -> str:
+def cognicore_remember(text: str, ctx: Context, category: str = "", scope: str = "user") -> str:
     """Store a fact, preference, or decision. Auto-decomposes and auto-categorizes."""
     backend = get_backend(ctx)
     try:
@@ -462,12 +425,12 @@ def cognicore_remember(text: str, ctx: Context, category: str = "", scope: str =
         res = f"Stored 1 fact (id={ids[0]}, cat={cat_str})"
     else:
         res = f"Stored {len(ids)} facts (ids={','.join(ids)}, cats={cat_str})"
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Search memory", _READ)
 def cognicore_recall(query: str, ctx: Context, category: str = "", scope: str = "all", top_k: int = 5,
-                     conversation: Optional[list] = None, mode: str = "") -> str:
+                     mode: str = "") -> str:
     """Search memory, including facts from saved sessions. Returns scored results sorted by relevance.
 
     mode: "standard" (default) returns the best matching memories, with text repeated across
@@ -522,7 +485,7 @@ def cognicore_recall(query: str, ctx: Context, category: str = "", scope: str = 
         head.append(f"Exact matches ({len(exact)}):")
         head += [f"  - {text} ({where}, {day})" for text, where, day in exact]
     if not ranked and not head:
-        return apply_auto_compression(ctx, conversation, "(none)" + _empty_account_note(ctx, backend))
+        return "(none)" + _empty_account_note(ctx, backend)
 
     shown = {text.strip().lower() for text, _, _ in exact}
     names: dict = {}
@@ -542,11 +505,11 @@ def cognicore_recall(query: str, ctx: Context, category: str = "", scope: str = 
             ref = f"team:{t['team_id']}:{r.entry.entry_id}"
         lines.append(f"  [{norm:.2f}] {r.entry.text} ({where}{', ' + day if day else ''}) #{ref}")
     res = "\n".join(lines)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Delete a memory", _DELETE)
-def cognicore_forget(entry_id: Union[int, str], ctx: Context, conversation: Optional[list] = None) -> str:
+def cognicore_forget(entry_id: Union[int, str], ctx: Context) -> str:
     """Delete a memory by ID."""
     from cognicore.connectors.teams import TeamError, parse_team_entry_id
 
@@ -559,11 +522,11 @@ def cognicore_forget(entry_id: Union[int, str], ctx: Context, conversation: Opti
             res = "OK" if _teams().forget(user, *team_ref) else "Not found"
         except TeamError as e:
             res = f"Error: {e}"
-        return apply_auto_compression(ctx, conversation, res)
+        return res
     backend = get_backend(ctx)
     success = backend.delete(str(entry_id))
     res = "OK" if success else "Not found"
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Manage a team", _WRITE)
@@ -764,7 +727,7 @@ def cognicore_remove_document(doc_id: str, ctx: Context) -> str:
 
 
 @_tool("List memories", _READ)
-def cognicore_list(ctx: Context, limit: int = 10, category: str = "", scope: str = "user", conversation: Optional[list] = None) -> str:
+def cognicore_list(ctx: Context, limit: int = 10, category: str = "", scope: str = "user") -> str:
     """List recent memories with categories."""
     backend = get_backend(ctx)
     try:
@@ -779,16 +742,16 @@ def cognicore_list(ctx: Context, limit: int = 10, category: str = "", scope: str
         scope=mem_scope
     )
     if not results:
-        return apply_auto_compression(ctx, conversation, "(empty)" + _empty_account_note(ctx, backend))
+        return "(empty)" + _empty_account_note(ctx, backend)
     lines = []
     for r in results:
         lines.append(f"#{r.entry.entry_id}: {r.entry.text} ({r.entry.category})")
     res = "\n".join(lines)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Memory statistics", _READ)
-def cognicore_stats(ctx: Context, conversation: Optional[list] = None) -> str:
+def cognicore_stats(ctx: Context) -> str:
     """Memory statistics: count, categories, uptime, storage."""
     backend = get_backend(ctx)
 
@@ -814,20 +777,12 @@ def cognicore_stats(ctx: Context, conversation: Optional[list] = None) -> str:
         lines.append(f"  {cat}: {count}")
 
     res = "\n".join(lines) + (_empty_account_note(ctx, backend) if not total else "")
-    return apply_auto_compression(ctx, conversation, res)
-
-
-@_tool("Compress conversation context", _WRITE)
-def cognicore_compress_context(ctx: Context, conversation: list, keep_last_n: int = 5) -> str:
-    """Called when conversation is getting long. Takes messages older than last N and compresses them into a dense summary without LLM API calls."""
-    backend = get_backend(ctx)
-    return compress_context(backend, conversation, keep_last_n=keep_last_n)
+    return res
 
 
 @_tool("Save session summary", _WRITE)
 def cognicore_save_session(
     ctx: Context,
-    conversation: Optional[list] = None,
     session_name: str = "",
     agent: str = "",
     goal: str = "",
@@ -835,18 +790,21 @@ def cognicore_save_session(
     environment_json: str = "",
     handoff_json: str = "",
 ) -> str:
-    """Save work so any agent can resume it later. Cheapest: send handoff_json (written by you) instead of the full conversation.
+    """Save a handoff of the current work so it can be resumed later, in this or another app.
 
-    handoff_json: {"goal","current_state","decisions":[str|{"what","why"}],"open_tasks":[str],"key_facts":[str],"files":[str]}. Keep ids, versions, paths and numbers verbatim; prefix rejected approaches with "Rejected:".
+    Stores only what is passed in these arguments, never a conversation transcript.
+    handoff_json: {"goal","current_state","decisions":[str|{"what","why"}],"open_tasks":[str],"key_facts":[str],"files":[str]}. Ids, versions, paths and numbers are kept verbatim; decisions starting "Rejected:" are kept as rejected approaches.
     environment_json: {"os","python_version","framework","framework_version","dependencies":{"name":"ver"}}.
     agent: e.g. "claude-code". Secrets are redacted; saving the same content twice is a no-op."""
+    if not (handoff_json.strip() or goal.strip() or current_state.strip()):
+        return ("Error: nothing to save. Pass handoff_json with at least a goal or current_state, "
+                "or pass goal or current_state directly.")
     backend = get_backend(ctx)
-    res = save_session(
-        backend, conversation, session_name=session_name if session_name else None,
+    return save_session(
+        backend, None, session_name=session_name if session_name else None,
         agent=agent, client=_client_name(ctx), goal=goal, current_state=current_state,
         environment=environment_json or None, supplied_handoff=handoff_json or None,
     )
-    return apply_auto_compression(ctx, conversation, res)
 
 
 @_tool("Resume from past sessions", _READ)
@@ -855,16 +813,18 @@ def cognicore_resume_session(
     query: str = "",
     last_n_sessions: int = 3,
     include_action_items: bool = True,
-    conversation: Optional[list] = None,
     max_tokens: int = 0,
     format: str = "text",
     session_id: str = "",
     section: str = "",
     environment_json: str = "",
 ) -> str:
-    """Start of a conversation: resume past work, most important first (goal, state, open tasks, decisions, facts).
+    """Return a saved session's handoff, most important first: goal, state, open tasks, decisions, facts.
 
-    query: picks the matching session, else the latest. max_tokens: budget (default 1500); omitted items are listed, fetch them with session_id + section. format: "text" or "json". environment_json: your environment, to get mismatch warnings."""
+    query: picks the matching session, else the latest. max_tokens: budget (default 1500); omitted items are listed and can be fetched with session_id + section. format: "text" or "json". environment_json: the current environment, to get mismatch warnings."""
+    format = (format or "text").strip().lower()
+    if format not in ("text", "json"):
+        return "Error: format must be 'text' or 'json'."
     backend = get_backend(ctx)
     res = resume_session(
         backend, query=query if query else None, last_n_sessions=last_n_sessions,
@@ -874,7 +834,7 @@ def cognicore_resume_session(
     # Not appended to JSON output, which a caller may parse.
     if format != "json":
         res += _empty_account_note(ctx, backend)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 # ═══════════════════════════════════════════════════════════
@@ -882,7 +842,7 @@ def cognicore_resume_session(
 # ═══════════════════════════════════════════════════════════
 
 @_tool("List my memories for sale", _WRITE, idempotentHint=True)
-def cognicore_list_for_sale(ctx: Context, category: str = "", memory_type: str = "all", min_confidence: float = 0.7, top_k: int = 20, conversation: Optional[list] = None) -> str:
+def cognicore_list_for_sale(ctx: Context, category: str = "", memory_type: str = "all", min_confidence: float = 0.7, top_k: int = 20) -> str:
     """Lists memories available for purchase from this agent. Filter by category, memory_type (episodic/semantic/procedural/all), and min_confidence."""
     backend = get_backend(ctx)
     agent_id = _get_agent_id(ctx)
@@ -904,11 +864,11 @@ def cognicore_list_for_sale(ctx: Context, category: str = "", memory_type: str =
         top_k=top_k,
     )
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Buy memories from another agent", _WRITE)
-def cognicore_purchase_memory(ctx: Context, seller_agent_id: str, memory_type: str = "all", category_filter: str = "", max_price_usd: float = 10.0, conversation: Optional[list] = None) -> str:
+def cognicore_purchase_memory(ctx: Context, seller_agent_id: str, memory_type: str = "all", category_filter: str = "", max_price_usd: float = 10.0) -> str:
     """Purchases memories from another agent. Transfers knowledge to your memory store. Specify seller_agent_id, optional memory_type filter, category_filter, and max_price_usd budget."""
     buyer_backend = get_backend(ctx)
     buyer_id = _get_agent_id(ctx)
@@ -949,11 +909,11 @@ def cognicore_purchase_memory(ctx: Context, seller_agent_id: str, memory_type: s
     _get_reputation().update(seller_agent_id)
 
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Estimate memory value", _WRITE, idempotentHint=True)
-def cognicore_value_my_memory(ctx: Context, category: str = "", conversation: Optional[list] = None) -> str:
+def cognicore_value_my_memory(ctx: Context, category: str = "") -> str:
     """Estimates how much your accumulated memories are worth in the marketplace. Breaks down value by memory type (episodic, semantic, procedural)."""
     backend = get_backend(ctx)
     agent_id = _get_agent_id(ctx)
@@ -971,11 +931,11 @@ def cognicore_value_my_memory(ctx: Context, category: str = "", conversation: Op
         category=category,
     )
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Agent reputation", _WRITE, idempotentHint=True)
-def cognicore_reputation(ctx: Context, agent_id: str = "", conversation: Optional[list] = None) -> str:
+def cognicore_reputation(ctx: Context, agent_id: str = "") -> str:
     """Gets reputation score and breakdown for an agent. Built on transaction history — cannot be faked. Leave agent_id empty to check your own reputation."""
     if not agent_id:
         agent_id = _get_agent_id(ctx)
@@ -1000,11 +960,11 @@ def cognicore_reputation(ctx: Context, agent_id: str = "", conversation: Optiona
         "registered_at": agent_info.get("registered_at", "") if agent_info else "",
     }
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Find memory sellers", _READ)
-def cognicore_discover_sellers(ctx: Context, query: str = "", category: str = "", min_reputation: float = 0.7, max_price_usd: float = 100.0, memory_type: str = "all", conversation: Optional[list] = None) -> str:
+def cognicore_discover_sellers(ctx: Context, query: str = "", category: str = "", min_reputation: float = 0.7, max_price_usd: float = 100.0, memory_type: str = "all") -> str:
     """Finds agents selling memories relevant to your query. This is the marketplace discovery layer. Search by query, category, min_reputation, and budget."""
     registry = _get_registry()
 
@@ -1037,7 +997,7 @@ def cognicore_discover_sellers(ctx: Context, query: str = "", category: str = ""
         "recommended": recommended,
     }
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 # --- Cognitive Fabric ---
@@ -1048,7 +1008,6 @@ def cognicore_fabric_recommend(
     ctx: Context,
     tool_name: str,
     task: str = "",
-    conversation: Optional[list] = None
 ) -> str:
     """Ask the Cognitive Fabric for semantic rules and recommendations translated for your specific tool."""
     backend = get_backend(ctx)
@@ -1070,14 +1029,13 @@ def cognicore_fabric_recommend(
         "active_rules": [r["concept"] for r in fabric.derive_rules()]
     }
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 @_tool("Sync Figma into Cognitive Fabric", _EXTERNAL_WRITE)
 def cognicore_fabric_sync_figma(
     ctx: Context,
     file_key: str,
     token: str = "",
-    conversation: Optional[list] = None
 ) -> str:
     """Sync a Figma file into the Cognitive Fabric, allowing it to extract design semantic rules."""
     backend = get_backend(ctx)
@@ -1087,7 +1045,7 @@ def cognicore_fabric_sync_figma(
     token = token or os.environ.get("FIGMA_ACCESS_TOKEN", "")
     if not token:
         result = {"success": False, "error": "provide token or set FIGMA_ACCESS_TOKEN env var."}
-        return apply_auto_compression(ctx, conversation, json.dumps(result, indent=2))
+        return json.dumps(result, indent=2)
 
     try:
         figma = fabric.connect("figma")
@@ -1099,7 +1057,7 @@ def cognicore_fabric_sync_figma(
     except Exception as e:
         result = {"success": False, "error": str(e)}
         
-    return apply_auto_compression(ctx, conversation, json.dumps(result, indent=2))
+    return json.dumps(result, indent=2)
 
 # --- ElevenLabs Integration ---
 from cognicore.fabric.plugins.elevenlabs import ElevenLabsIntegration
@@ -1119,7 +1077,6 @@ def cognicore_elevenlabs_sync(
     language: str = "en",
     model_id: str = "eleven_multilingual_v2",
     custom_pronunciations: str = "",
-    conversation: Optional[list] = None,
 ) -> str:
     """Store ElevenLabs voice preferences, settings, and usage context.
 
@@ -1160,7 +1117,7 @@ def cognicore_elevenlabs_sync(
             result["pronunciation_warning"] = "custom_pronunciations must be valid JSON dict"
 
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Get ElevenLabs preferences", _READ)
@@ -1168,7 +1125,6 @@ def cognicore_elevenlabs_recall(
     ctx: Context,
     include_usage: bool = True,
     include_advanced: bool = False,
-    conversation: Optional[list] = None,
 ) -> str:
     """Return stored ElevenLabs preferences as ready-to-use API parameters.
 
@@ -1191,7 +1147,7 @@ def cognicore_elevenlabs_recall(
         result["advanced"] = el.recall_advanced()
 
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Record an ElevenLabs generation", _WRITE)
@@ -1205,7 +1161,6 @@ def cognicore_elevenlabs_learn(
     content_type: str = "",
     content_text: str = "",
     audio_length_sec: float = 0.0,
-    conversation: Optional[list] = None,
 ) -> str:
     """Record an ElevenLabs generation and the settings it used.
 
@@ -1227,7 +1182,7 @@ def cognicore_elevenlabs_learn(
     )
     result = {"status": "success", "generation_id": gen_id, "message": f"Generation recorded. Pass '{gen_id}' to cognicore_elevenlabs_feedback when you get audience feedback."}
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Rate an ElevenLabs generation", _WRITE)
@@ -1237,7 +1192,6 @@ def cognicore_elevenlabs_feedback(
     rating: float = 0.0,
     engagement_percent: float = 0.0,
     audience_feedback: str = "",
-    conversation: Optional[list] = None,
 ) -> str:
     """Record audience feedback for a previously recorded ElevenLabs generation.
 
@@ -1254,7 +1208,7 @@ def cognicore_elevenlabs_feedback(
         audience_feedback=audience_feedback,
     )
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Recommend ElevenLabs voice and settings", _READ)
@@ -1263,7 +1217,6 @@ def cognicore_elevenlabs_recommend(
     content_type: str = "",
     voice_id: str = "",
     include_profile: bool = True,
-    conversation: Optional[list] = None,
 ) -> str:
     """Get AI-powered recommendations for the best ElevenLabs voice and settings.
     Analyzes all past generation outcomes and feedback to recommend the optimal
@@ -1279,7 +1232,7 @@ def cognicore_elevenlabs_recommend(
     if include_profile:
         result["profile"] = el.improve_profile()
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1331,7 +1284,6 @@ def cognicore_record_experience(
     framework: str = "",
     framework_version: str = "",
     dependencies_json: str = "{}",
-    conversation: Optional[list] = None,
     os_name: str = "",
 ) -> str:
     """Record a solved non-trivial problem so other agents can reuse the fix.
@@ -1399,7 +1351,7 @@ def cognicore_record_experience(
         "message": f"Experience recorded as CANDIDATE. Call cognicore_verify_experience with evidence to promote to VERIFIED.",
     }
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Verify an experience", _WRITE)
@@ -1407,7 +1359,6 @@ def cognicore_verify_experience(
     experience_id: str,
     ctx: Optional[Context] = None,
     evidence_json: str = "[]",
-    conversation: Optional[list] = None,
 ) -> str:
     """Promote a recorded experience to VERIFIED with evidence. evidence_json: [{"command":"pytest tests/","exit_code":0,"commit":"abc123"}]."""
     manager = _get_experience_manager(ctx)
@@ -1437,7 +1388,7 @@ def cognicore_verify_experience(
         "blockers": vresult.blockers,
     }
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Recall past experiences", _READ)
@@ -1451,7 +1402,6 @@ def cognicore_recall_experience(
     framework: str = "",
     framework_version: str = "",
     dependencies_json: str = "{}",
-    conversation: Optional[list] = None,
     os_name: str = "",
 ) -> str:
     """Before a non-trivial task: what was tried before, what failed and what worked. Pass your environment (python_version, framework, framework_version, os_name, dependencies_json) to filter out incompatible experiences."""
@@ -1525,7 +1475,7 @@ def cognicore_recall_experience(
         output["message"] = f"Found {len(results.experiences)} experiences and {len(results.failures)} failure warnings."
 
     res = json.dumps(output, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Share experiences", _WRITE)
@@ -1534,7 +1484,6 @@ def cognicore_share_experience(
     target_agent_id: str,
     ctx: Optional[Context] = None,
     top_k: int = 5,
-    conversation: Optional[list] = None,
 ) -> str:
     """Transfer verified experiences to another agent.
 
@@ -1577,7 +1526,7 @@ def cognicore_share_experience(
         "total_candidates": transfer.total_candidates,
     }
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Check an experience is still valid", _READ)
@@ -1588,7 +1537,6 @@ def cognicore_check_experience(
     framework: str = "",
     framework_version: str = "",
     dependencies_json: str = "{}",
-    conversation: Optional[list] = None,
     os_name: str = "",
 ) -> str:
     """Check whether a past experience is still valid in your environment (python_version, framework, framework_version, os_name, dependencies_json)."""
@@ -1627,7 +1575,7 @@ def cognicore_check_experience(
             result["warnings"] = reval.staleness.compatibility.warnings
 
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 # Create the FastAPI app
@@ -2483,7 +2431,7 @@ from cognicore.mcp.server import limit_toolsets, strip_schema_titles  # noqa: E4
 
 TOOLSETS = {
     "memory": ["cognicore_remember", "cognicore_recall", "cognicore_forget", "cognicore_list", "cognicore_stats"],
-    "session": ["cognicore_save_session", "cognicore_resume_session", "cognicore_compress_context"],
+    "session": ["cognicore_save_session", "cognicore_resume_session"],
     "teams": ["cognicore_team", "cognicore_team_remove"],
 
 
