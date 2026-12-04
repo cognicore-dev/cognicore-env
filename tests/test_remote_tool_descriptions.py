@@ -6,13 +6,12 @@ sources, and no hidden or encoded text". A description that tells the model
 when to call something is also a prompt-injection surface, because clients
 feed these strings straight to the model.
 """
-import asyncio
 import re
 import unicodedata
 
-from cognicore.connectors import remote
+from hosted_tools import all_tools
 
-TOOLS = {t.name: t for t in asyncio.run(remote.mcp.list_tools())}
+TOOLS = all_tools()  # opt-in toolsets included
 
 # Phrases that direct the model rather than describe the tool.
 INSTRUCTION_PATTERNS = [

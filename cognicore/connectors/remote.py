@@ -838,10 +838,13 @@ def cognicore_resume_session(
 
 
 # ═══════════════════════════════════════════════════════════
-# MEMORY COMMERCE TOOLS — Agent Knowledge Marketplace
+# MEMORY COMMERCE — Agent Knowledge Marketplace (not offered)
 # ═══════════════════════════════════════════════════════════
+# These functions are deliberately not registered as MCP tools, so the hosted
+# server never offers them, whatever COGNICORE_TOOLSETS says: the marketplace
+# makes a user's profile and listed memories visible to other users. The code
+# and its tests are kept; registering them again is a product decision.
 
-@_tool("List my memories for sale", _WRITE, idempotentHint=True)
 def cognicore_list_for_sale(ctx: Context, category: str = "", memory_type: str = "all", min_confidence: float = 0.7, top_k: int = 20) -> str:
     """Lists memories available for purchase from this agent. Filter by category, memory_type (episodic/semantic/procedural/all), and min_confidence."""
     backend = get_backend(ctx)
@@ -867,7 +870,6 @@ def cognicore_list_for_sale(ctx: Context, category: str = "", memory_type: str =
     return res
 
 
-@_tool("Buy memories from another agent", _WRITE)
 def cognicore_purchase_memory(ctx: Context, seller_agent_id: str, memory_type: str = "all", category_filter: str = "", max_price_usd: float = 10.0) -> str:
     """Purchases memories from another agent. Transfers knowledge to your memory store. Specify seller_agent_id, optional memory_type filter, category_filter, and max_price_usd budget."""
     buyer_backend = get_backend(ctx)
@@ -883,8 +885,9 @@ def cognicore_purchase_memory(ctx: Context, seller_agent_id: str, memory_type: s
     seller_info = registry.get(seller_agent_id)
     if not seller_info:
         return json.dumps({"error": f"Seller '{seller_agent_id}' not found in marketplace registry."})
-    # Agents are auto-registered by read-only tools, so being in the registry is
-    # not consent. Only sellers who listed their memories may be purchased from.
+    # Agents are auto-registered by the other marketplace functions (even a
+    # reputation lookup), so being in the registry is not consent. Only sellers
+    # who listed their memories may be purchased from.
     if not seller_info.get("for_sale"):
         return json.dumps({"error": f"Seller '{seller_agent_id}' has not listed memories for sale."})
 
@@ -912,7 +915,6 @@ def cognicore_purchase_memory(ctx: Context, seller_agent_id: str, memory_type: s
     return res
 
 
-@_tool("Estimate memory value", _WRITE, idempotentHint=True)
 def cognicore_value_my_memory(ctx: Context, category: str = "") -> str:
     """Estimates how much your accumulated memories are worth in the marketplace. Breaks down value by memory type (episodic, semantic, procedural)."""
     backend = get_backend(ctx)
@@ -934,7 +936,6 @@ def cognicore_value_my_memory(ctx: Context, category: str = "") -> str:
     return res
 
 
-@_tool("Agent reputation", _WRITE, idempotentHint=True)
 def cognicore_reputation(ctx: Context, agent_id: str = "") -> str:
     """Gets reputation score and breakdown for an agent. Built on transaction history — cannot be faked. Leave agent_id empty to check your own reputation."""
     if not agent_id:
@@ -963,7 +964,6 @@ def cognicore_reputation(ctx: Context, agent_id: str = "") -> str:
     return res
 
 
-@_tool("Find memory sellers", _READ)
 def cognicore_discover_sellers(ctx: Context, query: str = "", category: str = "", min_reputation: float = 0.7, max_price_usd: float = 100.0, memory_type: str = "all") -> str:
     """Finds agents selling memories relevant to your query. This is the marketplace discovery layer. Search by query, category, min_reputation, and budget."""
     registry = _get_registry()
@@ -2432,27 +2432,27 @@ from cognicore.mcp.server import limit_toolsets, strip_schema_titles  # noqa: E4
 TOOLSETS = {
     "memory": ["cognicore_remember", "cognicore_recall", "cognicore_forget", "cognicore_list", "cognicore_stats"],
     "session": ["cognicore_save_session", "cognicore_resume_session"],
-    "teams": ["cognicore_team", "cognicore_team_remove"],
-
-
     "documents": ["cognicore_add_document", "cognicore_list_documents", "cognicore_remove_document"],
+    "teams": ["cognicore_team", "cognicore_team_remove"],
     "experience": ["cognicore_record_experience", "cognicore_verify_experience", "cognicore_recall_experience",
                    "cognicore_share_experience", "cognicore_check_experience"],
-    "commerce": ["cognicore_list_for_sale", "cognicore_purchase_memory", "cognicore_value_my_memory",
-                 "cognicore_reputation", "cognicore_discover_sellers"],
     "figma": ["cognicore_figma_sync", "cognicore_figma_recall", "cognicore_figma_check_component",
               "cognicore_figma_record_implementation", "cognicore_figma_design_system", "cognicore_figma_recommend",
               "cognicore_fabric_recommend", "cognicore_fabric_sync_figma"],
     "elevenlabs": ["cognicore_elevenlabs_sync", "cognicore_elevenlabs_recall", "cognicore_elevenlabs_learn",
                    "cognicore_elevenlabs_feedback", "cognicore_elevenlabs_recommend"],
 }
-# Opt-in groups: left out unless COGNICORE_TOOLSETS names them (or says "all"), because every tool
-# definition costs tokens on every turn for every user.
-OPT_IN_TOOLSETS = {"teams"}
-# e.g. COGNICORE_TOOLSETS=memory,session,experience. Default: all tools except the opt-in groups.
-_toolsets_spec = os.environ.get("COGNICORE_TOOLSETS", "").strip() or ",".join(sorted(set(TOOLSETS) - OPT_IN_TOOLSETS))
-limit_toolsets(mcp, _toolsets_spec, TOOLSETS)
+# Opt-in groups: left out unless COGNICORE_TOOLSETS names them (or says "all"). Every tool definition
+# costs every user tokens on every turn, and the default set is what the Claude directory listing
+# describes: memory, sessions and documents.
+OPT_IN_TOOLSETS = {"teams", "experience", "figma", "elevenlabs"}
+DEFAULT_TOOLSETS = sorted(set(TOOLSETS) - OPT_IN_TOOLSETS)
 strip_schema_titles(mcp)
+# Every tool this server defines, including opt-in groups this deployment may not offer (tests check them all).
+ALL_TOOLS = dict(getattr(getattr(mcp, "_tool_manager", None), "_tools", {}))
+# e.g. COGNICORE_TOOLSETS=memory,session,experience. Default: DEFAULT_TOOLSETS.
+_toolsets_spec = os.environ.get("COGNICORE_TOOLSETS", "").strip() or ",".join(DEFAULT_TOOLSETS)
+limit_toolsets(mcp, _toolsets_spec, TOOLSETS)
 
 # Expose one canonical, authenticated MCP surface. Mounting the same app at "/"
 # previously made /sse and /messages reachable outside the /mcp-only auth check.

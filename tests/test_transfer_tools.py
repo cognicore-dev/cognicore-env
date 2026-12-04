@@ -37,8 +37,10 @@ def test_mcp_tools_keep_old_parameters_and_new_ones_are_optional(server, monkeyp
     import asyncio
 
     if server == "remote":
-        remote = pytest.importorskip("cognicore.connectors.remote")
-        schemas = _schemas(asyncio.run(remote.mcp.list_tools()))
+        pytest.importorskip("cognicore.connectors.remote")
+        from hosted_tools import all_tools
+
+        schemas = _schemas(all_tools().values())  # experience tools are opt-in
         exp = schemas["cognicore_record_experience"]
         assert "os_name" in exp["properties"] and "os_name" not in exp.get("required", [])
         for name in ("cognicore_recall_experience", "cognicore_check_experience"):
@@ -125,6 +127,7 @@ def test_toolsets_groups_cover_every_hosted_tool():
     opt_in = {name for group in remote.OPT_IN_TOOLSETS for name in remote.TOOLSETS[group]}
     assert listed == grouped - opt_in  # a new tool must be put in a group; opt-in groups are off by default
     assert opt_in and not opt_in & listed
+    assert set(remote.ALL_TOOLS) == grouped  # every defined tool, opt-in or not, is in a group
 
 
 @pytest.mark.parametrize("spec,kept", [
@@ -150,11 +153,12 @@ def test_limit_toolsets(spec, kept):
 
 def test_hosted_toolset_token_cost(monkeypatch):
     """Report what a memory-only hosted server costs per turn (kept as a regression bound)."""
-    import asyncio
     import json
 
     remote = pytest.importorskip("cognicore.connectors.remote")
-    tools = asyncio.run(remote.mcp.list_tools())
+    from hosted_tools import all_tools
+
+    tools = all_tools().values()
     keep = set(remote.TOOLSETS["memory"] + remote.TOOLSETS["session"] + remote.TOOLSETS["experience"])
     cost = sum(len(json.dumps({"name": t.name, "description": t.description, "input_schema": t.inputSchema}))
                for t in tools if t.name in keep) // 4

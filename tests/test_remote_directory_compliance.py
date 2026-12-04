@@ -11,10 +11,13 @@ from types import SimpleNamespace
 
 import jwt
 import pytest
+from hosted_tools import all_tools
 
 from cognicore.connectors import remote
 
-TOOLS = {t.name: t for t in asyncio.run(remote.mcp.list_tools())}
+TOOLS = all_tools()  # opt-in toolsets included
+MARKETPLACE = ("cognicore_list_for_sale", "cognicore_purchase_memory", "cognicore_value_my_memory",
+               "cognicore_reputation", "cognicore_discover_sellers")
 
 
 def test_no_hosted_tool_accepts_a_conversation():
@@ -28,6 +31,20 @@ def test_no_hosted_tool_accepts_a_conversation():
 def test_conversation_compression_is_gone():
     assert "cognicore_compress_context" not in TOOLS
     assert not hasattr(remote, "apply_auto_compression")
+
+
+def test_marketplace_is_never_offered():
+    """Not registered at all, so no COGNICORE_TOOLSETS value (not even "all") can offer it."""
+    assert not set(MARKETPLACE) & set(TOOLS)
+    assert all(callable(getattr(remote, name)) for name in MARKETPLACE)  # the code is kept
+
+
+def test_default_toolsets_are_memory_session_and_documents():
+    assert remote.DEFAULT_TOOLSETS == ["documents", "memory", "session"]
+    assert {"experience", "figma", "elevenlabs", "teams"} <= remote.OPT_IN_TOOLSETS
+    if not remote._toolsets_spec or remote._toolsets_spec == ",".join(remote.DEFAULT_TOOLSETS):
+        offered = {t.name for t in asyncio.run(remote.mcp.list_tools())}
+        assert offered == {n for g in remote.DEFAULT_TOOLSETS for n in remote.TOOLSETS[g]}
 
 
 def _ctx(user_id):
