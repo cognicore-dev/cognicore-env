@@ -10,7 +10,7 @@ It does **not** cover the open-source `cognicore-env` Python package when you ru
 
 Historical ChatGPT archives imported through the Retrospective Memory Engine live in a separate SQLite database. When you explicitly enable history sync, the hosted service stores a copy of the archive as imported in your signed-in account so your other devices can restore it. This includes source messages, derived claims, attachment references, and verification receipts. [History sync, redaction, and deletion](docs/history.md#sync-history-across-devices)
 
-- You sign in with Google or GitHub. With Google we receive **your Google account ID only**, not your name, email, contacts, Drive or any other Google data. With GitHub we receive your **GitHub user ID and username** only, not your email, repositories or private data.
+- You sign in with Google or GitHub. With Google we receive **your Google account ID only**, not your name, email, contacts, Drive or any other Google data. With GitHub we keep your **GitHub user ID and username** only, not your email, repositories or private data.
 - We store **what you ask CogniCore to remember**, in a database that belongs to your account alone.
 - We **do not sell** your data, show ads, use analytics trackers, or use your data to train AI models.
 - You can delete individual memories at any time, and ask us to delete everything.
@@ -21,13 +21,13 @@ Historical ChatGPT archives imported through the Retrospective Memory Engine liv
 
 *If you sign in with Google:* we ask Google only to confirm who you are (the `openid` permission), not for your name, email address, profile picture, contacts, Drive or any other data. Google tells us one thing: the numeric ID of your Google account, which does not reveal your name or email address. Your account inside CogniCore is identified as `google:<that ID>`. Google also gives us temporary tokens during sign-in; we use them once to confirm the ID and do not store them.
 
-*If you sign in with GitHub:* We request no GitHub permissions beyond your public profile, and we read two things: your numeric GitHub user ID and your username. Your account inside CogniCore is identified as `github:<your user ID>`. GitHub gives us a temporary access token during sign-in; we use it once to read your ID and username, and do not store it.
+*If you sign in with GitHub:* We request no GitHub permissions beyond your public profile. GitHub returns that public profile, and we keep two things from it: your numeric GitHub user ID and your username. Your account inside CogniCore is identified as `github:<your user ID>`. GitHub gives us a temporary access token during sign-in; we use it once to read your ID and username, and do not store it.
 
 **2. What you store through CogniCore's tools.** This is the content the service exists to keep for you, for example:
 
 - facts and notes you ask it to remember
 - session handoffs your AI app saves for you: the goal, current state, decisions, open tasks and facts it writes, not the conversation itself
-- documents you add (PDF, image, text or Markdown files), split into sections
+- documents you add (PDF, image, text or Markdown files), split into sections. Text in images and scanned pages is read on our server; documents are not sent to any other service. If you attach a file in ChatGPT, our server downloads it from OpenAI's file storage.
 
 The hosted service no longer offers its experience, Figma and ElevenLabs tools. Anything you stored with them earlier (recorded experiences, Figma design data, ElevenLabs voice preferences) stays in your account until you delete it or ask us to.
 
@@ -35,7 +35,7 @@ The hosted service no longer offers its experience, Figma and ElevenLabs tools. 
 
 **Project context stays on your computer.** `.cognicore/context.md` is a file in your repository, and each item in it records the date, who added it (your git `user.name`, or the agent's name) and the session it came from. Suggested items waiting for you to accept them are kept in `~/.cognicore/mcp/project_suggestions.json`, with a short hash of each item you accepted or dismissed so it isn't suggested again. Neither is uploaded to us. The file reaches other people only if you commit and push it.
 
-**3. Not your conversations.** No CogniCore tool accepts your conversation or its transcript. The server receives only the arguments your AI app passes when it calls a tool, such as the text of a memory to save or a search query.
+**3. Not your conversations.** No CogniCore tool accepts your conversation or its transcript. The server receives only the arguments your AI app passes when it calls a tool, such as the text of a memory to save or a search query. The one exception is history sync, described at the top: if you turn it on, the ChatGPT archives you import, including their messages, are stored in your account.
 
 **4. Technical data.** Server logs: our web server and app record the IP address, time, requested address, status code and any errors for each request. We keep them on our own server for up to 14 days to run and secure the service. We set one short-lived sign-in cookie (up to 10 minutes) and no analytics or advertising cookies.
 
