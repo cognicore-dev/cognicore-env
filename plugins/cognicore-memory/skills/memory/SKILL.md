@@ -5,7 +5,7 @@ description: Guidelines for when to recall stored context and when to offer to s
 
 # CogniCore Memory Guidelines
 
-You have access to a persistent memory backend via the `cognicore` MCP server. This allows you to remember important information across conversations for the user.
+You have access to a persistent memory backend via the `cognicore` MCP server. It keeps information the user chose to save, so it can be used in later conversations.
 
 ## When to Remember
 - Offer to remember explicit user preferences (e.g., "always use TypeScript", "prefer dark mode").
@@ -15,9 +15,10 @@ You have access to a persistent memory backend via the `cognicore` MCP server. T
 - Except when the user explicitly asked, confirm with the user before calling `cognicore_remember`.
 
 ## When to Recall
-- Actively use `cognicore_recall` at the start of a new project session to check if there are known constraints or context.
-- If a user asks "what was the database we chose?", use `cognicore_recall` before answering.
-- If you face a cryptic bug, check if a solution was previously stored.
+Search memory only when the user asks for it or the request clearly depends on earlier context. Do not search at the start of every conversation.
+- The user asks about something from before: "what was the database we chose?" → use `cognicore_recall` before answering.
+- The user asks to continue earlier work → use `cognicore_resume_session`.
+- You hit a bug the user says was solved before → search for the stored solution.
 
 ## Project vs User Scope
 - Use **project** scope when the information is specific to the current codebase or project context. (e.g., "This project uses FastAPI.")

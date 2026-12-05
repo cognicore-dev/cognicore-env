@@ -76,3 +76,6 @@ deploy/.env
 
 # Documents fetched by scripts/bench_documents.py --download
 benchmarks/data/documents/
+
+# Local agent notes, never committed
+CLAUDE.md

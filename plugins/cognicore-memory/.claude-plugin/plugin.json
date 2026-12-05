@@ -1,8 +1,8 @@
 {
   "name": "cognicore-memory",
   "displayName": "CogniCore Memory",
-  "version": "1.1.0",
-  "description": "Persistent, searchable memory for Claude across conversations, through the hosted CogniCore server. Save project decisions, preferences, bug fixes and session handoffs, then recall them later. Sign in with GitHub or Google; your memories live in a database of your own, and you can self-host the server.",
+  "version": "1.2.0",
+  "description": "Persistent, searchable memory for Claude across conversations, through the hosted CogniCore server. Save project decisions, preferences, bug fixes, session handoffs and documents when you choose to, then recall them later. Sign in with GitHub or Google; your memories live in a database of your own, and you can self-host the server.",
   "author": {
     "name": "CogniCore",
     "url": "https://github.com/cognicore-dev/cognicore-env"
