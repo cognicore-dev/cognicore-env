@@ -1,6 +1,6 @@
 # CogniCore Privacy Policy
 
-**Effective date:** 4 December 2026
+**Effective date:** 5 December 2026
 
 This policy explains what data the hosted CogniCore service collects, how it is used, and the choices you have. It covers the hosted MCP server at `https://mcp.cognicoree.tech`, which is what you use when you connect CogniCore to Claude, ChatGPT or another AI app.
 
@@ -30,6 +30,8 @@ Historical ChatGPT archives imported through the Retrospective Memory Engine liv
 - documents you add (PDF, image, text or Markdown files), split into sections. Text in images and scanned pages is read on our server; documents are not sent to any other service. If you attach a file in ChatGPT, our server downloads it from OpenAI's file storage.
 
 The hosted service no longer offers its experience, Figma and ElevenLabs tools. Anything you stored with them earlier (recorded experiences, Figma design data, ElevenLabs voice preferences) stays in your account until you delete it or ask us to.
+
+Two other features were removed. Session summaries that the hosted service saved automatically from long conversations remain in your account until you delete them: ask your AI app to recall them (they are labelled `conversation_summary`) and to forget them by ID, or ask us. Marketplace profiles and listings created before the marketplace was removed (your account ID, memory counts and categories, reputation, prices and any purchase records) remain on the server until you ask us to delete them; there is no longer a tool to remove them.
 
 **Sessions synced from your computer, if you turn sync on.** If you run `cognicore login` on your computer, the CogniCore plugin for Claude Code and Codex also uploads each session's handoff to your account. That's the goal, current state, open tasks, decisions with their reasons, facts, exact values such as ticket IDs and versions, the paths of files mentioned, and the project folder's path. It is not the transcript. Secrets detected in it are redacted on your computer and again on our server. Until you sign in this way, the plugin sends us nothing. `cognicore logout` stops it.
 
@@ -62,7 +64,7 @@ We share data only in these cases:
   - Google and GitHub, for sign-in, depending on which you choose
   - our hosting provider (currently Microsoft Azure), which stores the data and runs the server
   - Cloudflare, which provides the domain name service for `cognicoree.tech` and hosts the website at <https://cognicoree.tech>
-- **Sarvam AI (India), for synced sessions, when the server has it turned on.** To shorten long synced sessions, our server may send the summary part of a session's handoff to Sarvam AI to be rewritten. That's the goal, state, decisions, open tasks, facts and file paths, after secrets are redacted. It is not the transcript. The shorter version replaces it in your account, and every ID, version and path must still match the original. Sarvam's own privacy policy applies to that request. Sessions you save directly in claude.ai or another app are not sent. The request is sent over an encrypted (HTTPS) connection and obvious secrets such as keys and tokens are removed first; Sarvam receives the remaining text in readable form to produce the summary.
+- **Sarvam AI (India), for sessions synced with `cognicore login`.** The hosted service currently uses Sarvam AI to shorten long synced sessions. When a session synced from your computer has a long handoff (about 3,000 tokens or more), our server sends the summary part of it to Sarvam AI to be rewritten: the goal, state, decisions, open tasks, facts and file paths, after secrets are redacted, up to about 6,000 tokens. It is not the transcript. The shorter version replaces it in your account, and every ID, version and path must still match the original. Sarvam's own privacy policy applies to that request. Tool calls made directly in claude.ai, ChatGPT or another AI app, including sessions saved there, are never sent to Sarvam AI. The request is sent over an encrypted (HTTPS) connection and obvious secrets such as keys and tokens are removed first; Sarvam receives the remaining text in readable form to produce the summary.
 - **When required by law**, or to protect the service and its users from abuse.
 
 ## How long we keep it
