@@ -79,6 +79,7 @@ Roles: owner, editor, viewer. Each team's memory is its own database (`team_<has
 | `ANTHROPIC_API_KEY` | With vision | API key for `COGNICORE_VISION_PROVIDER=anthropic`. |
 | `COGNICORE_EXTRA_REDIRECT_URIS` | No | Comma-separated extra OAuth redirect URIs accepted at `/register`, on top of Claude's callbacks and RFC 8252 loopback. Add one per MCP client that needs to register dynamically — e.g. `https://connect.smithery.ai/oauth/callback` for Smithery. |
 | `COGNICORE_TOOLSETS` | No | Comma-separated tool groups to offer (`memory`, `session`, `documents`, `experience`, `figma`, `elevenlabs`, `teams`) or `all`. Default: `memory,session,documents`; the others are opt-in. The marketplace is not registered and cannot be turned on here. |
+| `COGNICORE_FIGMA_WEBHOOK_PASSCODE` | No | Turns on `POST /webhooks/figma`, which stores Figma file-change events. Off (404) when unset. Use the same value as the `passcode` you give Figma when creating the webhook; events without it are refused with 403. |
 | `COGNICORE_RATE_LIMIT_USER` | No | Requests per minute per signed-in user. Default `120`; `0` turns it off. |
 | `COGNICORE_RATE_LIMIT_IP` | No | Requests per minute per IP address for requests without a valid token (sign-in steps, scans). Default `120`; `0` turns it off. Signed-in users are never limited per IP, because Claude and ChatGPT share IP ranges. |
 

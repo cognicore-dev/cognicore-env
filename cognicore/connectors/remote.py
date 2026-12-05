@@ -2404,20 +2404,28 @@ from fastapi import status as _status
 
 @app.post("/webhooks/figma", status_code=_status.HTTP_200_OK)
 async def figma_webhook(request: Request):
-    """Figma Webhook endpoint.
+    """Figma Webhook endpoint, off unless COGNICORE_FIGMA_WEBHOOK_PASSCODE is set.
 
-    Register this URL in Figma (Settings -> Webhooks):
-        POST https://your-cognicore-server/webhooks/figma
-
-    When Figma fires a FILE_UPDATE or FILE_VERSION_UPDATE event,
-    CogniCore stores it as memory so agents know when designs changed.
+    Create the webhook with Figma's REST API (POST /v2/webhooks) pointing at
+        https://your-cognicore-server/webhooks/figma
+    with the same passcode. Figma sends it in every event body; events without it are refused.
 
     Figma docs: https://developers.figma.com/docs/rest-api/webhooks/
     """
+    import secrets
+
+    expected = os.environ.get("COGNICORE_FIGMA_WEBHOOK_PASSCODE", "")
+    if not expected:
+        raise HTTPException(status_code=404, detail="Not Found")
     try:
         event = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    if not isinstance(event, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    passcode = event.pop("passcode", None)
+    if not isinstance(passcode, str) or not secrets.compare_digest(passcode, expected):
+        raise HTTPException(status_code=403, detail="Wrong or missing webhook passcode")
 
     event_type = event.get("event_type", "UNKNOWN")
     file_key   = event.get("file_key", "")
