@@ -48,12 +48,21 @@ if not hasattr(FastMCP, "sse_app"):
         )
     FastMCP.sse_app = sse_app
 
-from cognicore.mcp.server import MEMORY_INSTRUCTIONS  # noqa: E402
+# The hosted server's own instructions. The local server's MEMORY_INSTRUCTIONS tell the agent to resume
+# and save on its own at the start and end of every task; on the hosted server (Claude directory, ChatGPT)
+# memory is read when the work calls for it and written only with the user's agreement.
+HOSTED_INSTRUCTIONS = (
+    "CogniCore keeps the signed-in user's memories: remembered notes, saved session handoffs and "
+    "documents, in a database of their own. cognicore_recall searches them and cognicore_resume_session "
+    "returns a saved handoff of earlier work; use them when the user asks about earlier work or the "
+    "request depends on it. cognicore_remember and cognicore_save_session store only what they are "
+    "given; store something when the user asks to, or after they agree to an offer to save it."
+)
 
 if _transport_security is not None:
-    mcp = FastMCP("cognicore-remote", instructions=MEMORY_INSTRUCTIONS, transport_security=_transport_security)
+    mcp = FastMCP("cognicore-remote", instructions=HOSTED_INSTRUCTIONS, transport_security=_transport_security)
 else:
-    mcp = FastMCP("cognicore-remote", instructions=MEMORY_INSTRUCTIONS)
+    mcp = FastMCP("cognicore-remote", instructions=HOSTED_INSTRUCTIONS)
 security = HTTPBearer()
 
 # ── Tool annotations ──────────────────────────────────────────────────────
@@ -254,12 +263,7 @@ from cognicore.memory.categorize import auto_categorize
 from cognicore.memory.brief_filters import agent_in_query, iso_day
 from cognicore.memory.compact_recall import compact_search
 from cognicore.memory.recall_extras import agent_sessions, literal_hits, memory_counts
-from cognicore.memory.context_preservation import (
-    TokenBudget,
-    compress_context,
-    save_session,
-    resume_session,
-)
+from cognicore.memory.context_preservation import save_session, resume_session
 from cognicore.commerce.marketplace import (
     AgentRegistry,
     TransactionLedger,
@@ -371,38 +375,6 @@ def _empty_account_note(ctx: Context | None, backend) -> str:
     )
 
 
-def apply_auto_compression(ctx: Context, conversation: Optional[list], current_response: str) -> str:
-    """Check token count and automatically compress if over 150,000 tokens."""
-    if not conversation or not isinstance(conversation, list):
-        return current_response
-        
-    total_tokens = TokenBudget.estimate_tokens(conversation)
-    
-    if total_tokens > 150_000:
-        backend = get_backend(ctx)
-        # Keep recent 20%, compress oldest 80%
-        keep_last_n = max(1, int(len(conversation) * 0.2))
-        
-        # This handles compression AND storing to SQLite (via compress_context)
-        compressed_json = compress_context(backend, conversation, keep_last_n=keep_last_n)
-        try:
-            data = json.loads(compressed_json)
-            summary = data.get("summary", compressed_json)
-        except Exception:
-            summary = compressed_json
-            
-        signal = (
-            "Context compressed. \n"
-            "Summary of previous discussion attached.\n"
-            "Continue from here.\n\n"
-            "--- COMPRESSED SUMMARY ---\n"
-            f"{summary}\n"
-            "--------------------------\n\n"
-        )
-        return signal + current_response
-        
-    return current_response
-
 import time as _time
 
 _server_start_time = _time.time()
@@ -429,8 +401,11 @@ def _teams():
 
 
 @_tool("Remember a fact", _WRITE)
-def cognicore_remember(text: str, ctx: Context, category: str = "", scope: str = "user", conversation: Optional[list] = None) -> str:
-    """Store a fact, preference, or decision. Auto-decomposes and auto-categorizes."""
+def cognicore_remember(text: str, ctx: Context, category: str = "", scope: str = "user") -> str:
+    """Store a fact, preference or decision in the signed-in user's memory.
+
+    Text with several statements is stored as separate facts, each categorised automatically unless
+    category is given. scope: "user" (default, applies everywhere) or "project"."""
     backend = get_backend(ctx)
     try:
         mem_scope = MemoryScope(scope.lower())
@@ -462,12 +437,12 @@ def cognicore_remember(text: str, ctx: Context, category: str = "", scope: str =
         res = f"Stored 1 fact (id={ids[0]}, cat={cat_str})"
     else:
         res = f"Stored {len(ids)} facts (ids={','.join(ids)}, cats={cat_str})"
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Search memory", _READ)
 def cognicore_recall(query: str, ctx: Context, category: str = "", scope: str = "all", top_k: int = 5,
-                     conversation: Optional[list] = None, mode: str = "") -> str:
+                     mode: str = "") -> str:
     """Search memory, including facts from saved sessions. Returns scored results sorted by relevance.
 
     mode: "standard" (default) returns the best matching memories, with text repeated across
@@ -522,7 +497,7 @@ def cognicore_recall(query: str, ctx: Context, category: str = "", scope: str = 
         head.append(f"Exact matches ({len(exact)}):")
         head += [f"  - {text} ({where}, {day})" for text, where, day in exact]
     if not ranked and not head:
-        return apply_auto_compression(ctx, conversation, "(none)" + _empty_account_note(ctx, backend))
+        return "(none)" + _empty_account_note(ctx, backend)
 
     shown = {text.strip().lower() for text, _, _ in exact}
     names: dict = {}
@@ -542,11 +517,11 @@ def cognicore_recall(query: str, ctx: Context, category: str = "", scope: str = 
             ref = f"team:{t['team_id']}:{r.entry.entry_id}"
         lines.append(f"  [{norm:.2f}] {r.entry.text} ({where}{', ' + day if day else ''}) #{ref}")
     res = "\n".join(lines)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Delete a memory", _DELETE)
-def cognicore_forget(entry_id: Union[int, str], ctx: Context, conversation: Optional[list] = None) -> str:
+def cognicore_forget(entry_id: Union[int, str], ctx: Context) -> str:
     """Delete a memory by ID."""
     from cognicore.connectors.teams import TeamError, parse_team_entry_id
 
@@ -554,16 +529,15 @@ def cognicore_forget(entry_id: Union[int, str], ctx: Context, conversation: Opti
     if team_ref:
         user = _authenticated_user(ctx)
         if not user:
-            return "Error: team memory is available on the hosted server."
+            return "Error: team memory is only available on the hosted server (mcp.cognicoree.tech)."
         try:
-            res = "OK" if _teams().forget(user, *team_ref) else "Not found"
+            res = "OK" if _teams().forget(user, *team_ref) else f"Not found: no team memory {entry_id} that you can delete."
         except TeamError as e:
             res = f"Error: {e}"
-        return apply_auto_compression(ctx, conversation, res)
+        return res
     backend = get_backend(ctx)
     success = backend.delete(str(entry_id))
-    res = "OK" if success else "Not found"
-    return apply_auto_compression(ctx, conversation, res)
+    return "OK" if success else f"Not found: no memory with id {entry_id} in this account."
 
 
 @_tool("Manage a team", _WRITE)
@@ -576,7 +550,7 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
 
     user = _authenticated_user(ctx)
     if not user:
-        return "Error: team memory is available on the hosted server."
+        return "Error: team memory is only available on the hosted server (mcp.cognicoree.tech)."
     teams = _teams()
     action = (action or "").strip().lower()
     try:
@@ -621,7 +595,7 @@ def cognicore_team_remove(team: str, ctx: Context, member: str = "", delete_team
 
     user = _authenticated_user(ctx)
     if not user:
-        return "Error: team memory is available on the hosted server."
+        return "Error: team memory is only available on the hosted server (mcp.cognicoree.tech)."
     try:
         if delete_team:
             return f"Deleted team {_teams().delete(user, team)} and its shared memory."
@@ -760,12 +734,12 @@ def cognicore_remove_document(doc_id: str, ctx: Context) -> str:
     from cognicore.memory import documents as _docs
 
     removed = _docs.remove_document(get_backend(ctx), (doc_id or "").strip())
-    return f"Removed {removed} sections." if removed else "Not found"
+    return f"Removed {removed} sections." if removed else f"Not found: no document with id {doc_id!r} in this account."
 
 
 @_tool("List memories", _READ)
-def cognicore_list(ctx: Context, limit: int = 10, category: str = "", scope: str = "user", conversation: Optional[list] = None) -> str:
-    """List recent memories with categories."""
+def cognicore_list(ctx: Context, limit: int = 10, category: str = "", scope: str = "user") -> str:
+    """List stored memories with their ids and categories, up to limit (default 10). scope: "user" (default) or "project"."""
     backend = get_backend(ctx)
     try:
         mem_scope = MemoryScope(scope.lower())
@@ -779,17 +753,17 @@ def cognicore_list(ctx: Context, limit: int = 10, category: str = "", scope: str
         scope=mem_scope
     )
     if not results:
-        return apply_auto_compression(ctx, conversation, "(empty)" + _empty_account_note(ctx, backend))
+        return "(empty)" + _empty_account_note(ctx, backend)
     lines = []
     for r in results:
         lines.append(f"#{r.entry.entry_id}: {r.entry.text} ({r.entry.category})")
     res = "\n".join(lines)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Memory statistics", _READ)
-def cognicore_stats(ctx: Context, conversation: Optional[list] = None) -> str:
-    """Memory statistics: count, categories, uptime, storage."""
+def cognicore_stats(ctx: Context) -> str:
+    """Count the signed-in user's memories (remembered notes and facts from saved sessions), per category, plus server uptime."""
     backend = get_backend(ctx)
 
     # Every memory: remembered notes and facts from saved sessions (a search of
@@ -814,20 +788,12 @@ def cognicore_stats(ctx: Context, conversation: Optional[list] = None) -> str:
         lines.append(f"  {cat}: {count}")
 
     res = "\n".join(lines) + (_empty_account_note(ctx, backend) if not total else "")
-    return apply_auto_compression(ctx, conversation, res)
-
-
-@_tool("Compress conversation context", _WRITE)
-def cognicore_compress_context(ctx: Context, conversation: list, keep_last_n: int = 5) -> str:
-    """Called when conversation is getting long. Takes messages older than last N and compresses them into a dense summary without LLM API calls."""
-    backend = get_backend(ctx)
-    return compress_context(backend, conversation, keep_last_n=keep_last_n)
+    return res
 
 
 @_tool("Save session summary", _WRITE)
 def cognicore_save_session(
     ctx: Context,
-    conversation: Optional[list] = None,
     session_name: str = "",
     agent: str = "",
     goal: str = "",
@@ -835,18 +801,21 @@ def cognicore_save_session(
     environment_json: str = "",
     handoff_json: str = "",
 ) -> str:
-    """Save work so any agent can resume it later. Cheapest: send handoff_json (written by you) instead of the full conversation.
+    """Save a handoff of the current work so it can be resumed later, in this or another app.
 
-    handoff_json: {"goal","current_state","decisions":[str|{"what","why"}],"open_tasks":[str],"key_facts":[str],"files":[str]}. Keep ids, versions, paths and numbers verbatim; prefix rejected approaches with "Rejected:".
+    Stores only what is passed in these arguments, never a conversation transcript.
+    handoff_json: {"goal","current_state","decisions":[str|{"what","why"}],"open_tasks":[str],"key_facts":[str],"files":[str]}. Ids, versions, paths and numbers are kept verbatim; decisions starting "Rejected:" are kept as rejected approaches.
     environment_json: {"os","python_version","framework","framework_version","dependencies":{"name":"ver"}}.
     agent: e.g. "claude-code". Secrets are redacted; saving the same content twice is a no-op."""
+    if not (handoff_json.strip() or goal.strip() or current_state.strip()):
+        return ("Error: nothing to save. Pass handoff_json with at least a goal or current_state, "
+                "or pass goal or current_state directly.")
     backend = get_backend(ctx)
-    res = save_session(
-        backend, conversation, session_name=session_name if session_name else None,
+    return save_session(
+        backend, None, session_name=session_name if session_name else None,
         agent=agent, client=_client_name(ctx), goal=goal, current_state=current_state,
         environment=environment_json or None, supplied_handoff=handoff_json or None,
     )
-    return apply_auto_compression(ctx, conversation, res)
 
 
 @_tool("Resume from past sessions", _READ)
@@ -855,16 +824,18 @@ def cognicore_resume_session(
     query: str = "",
     last_n_sessions: int = 3,
     include_action_items: bool = True,
-    conversation: Optional[list] = None,
     max_tokens: int = 0,
     format: str = "text",
     session_id: str = "",
     section: str = "",
     environment_json: str = "",
 ) -> str:
-    """Start of a conversation: resume past work, most important first (goal, state, open tasks, decisions, facts).
+    """Return a saved session's handoff, most important first: goal, state, open tasks, decisions, facts.
 
-    query: picks the matching session, else the latest. max_tokens: budget (default 1500); omitted items are listed, fetch them with session_id + section. format: "text" or "json". environment_json: your environment, to get mismatch warnings."""
+    query: picks the matching session, else the latest. max_tokens: budget (default 1500); omitted items are listed and can be fetched with session_id + section. format: "text" or "json". environment_json: the current environment, to get mismatch warnings."""
+    format = (format or "text").strip().lower()
+    if format not in ("text", "json"):
+        return "Error: format must be 'text' or 'json'."
     backend = get_backend(ctx)
     res = resume_session(
         backend, query=query if query else None, last_n_sessions=last_n_sessions,
@@ -874,15 +845,18 @@ def cognicore_resume_session(
     # Not appended to JSON output, which a caller may parse.
     if format != "json":
         res += _empty_account_note(ctx, backend)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 # ═══════════════════════════════════════════════════════════
-# MEMORY COMMERCE TOOLS — Agent Knowledge Marketplace
+# MEMORY COMMERCE — Agent Knowledge Marketplace (not offered)
 # ═══════════════════════════════════════════════════════════
+# These functions are deliberately not registered as MCP tools, so the hosted
+# server never offers them, whatever COGNICORE_TOOLSETS says: the marketplace
+# makes a user's profile and listed memories visible to other users. The code
+# and its tests are kept; registering them again is a product decision.
 
-@_tool("List my memories for sale", _WRITE, idempotentHint=True)
-def cognicore_list_for_sale(ctx: Context, category: str = "", memory_type: str = "all", min_confidence: float = 0.7, top_k: int = 20, conversation: Optional[list] = None) -> str:
+def cognicore_list_for_sale(ctx: Context, category: str = "", memory_type: str = "all", min_confidence: float = 0.7, top_k: int = 20) -> str:
     """Lists memories available for purchase from this agent. Filter by category, memory_type (episodic/semantic/procedural/all), and min_confidence."""
     backend = get_backend(ctx)
     agent_id = _get_agent_id(ctx)
@@ -904,11 +878,10 @@ def cognicore_list_for_sale(ctx: Context, category: str = "", memory_type: str =
         top_k=top_k,
     )
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
-@_tool("Buy memories from another agent", _WRITE)
-def cognicore_purchase_memory(ctx: Context, seller_agent_id: str, memory_type: str = "all", category_filter: str = "", max_price_usd: float = 10.0, conversation: Optional[list] = None) -> str:
+def cognicore_purchase_memory(ctx: Context, seller_agent_id: str, memory_type: str = "all", category_filter: str = "", max_price_usd: float = 10.0) -> str:
     """Purchases memories from another agent. Transfers knowledge to your memory store. Specify seller_agent_id, optional memory_type filter, category_filter, and max_price_usd budget."""
     buyer_backend = get_backend(ctx)
     buyer_id = _get_agent_id(ctx)
@@ -923,8 +896,9 @@ def cognicore_purchase_memory(ctx: Context, seller_agent_id: str, memory_type: s
     seller_info = registry.get(seller_agent_id)
     if not seller_info:
         return json.dumps({"error": f"Seller '{seller_agent_id}' not found in marketplace registry."})
-    # Agents are auto-registered by read-only tools, so being in the registry is
-    # not consent. Only sellers who listed their memories may be purchased from.
+    # Agents are auto-registered by the other marketplace functions (even a
+    # reputation lookup), so being in the registry is not consent. Only sellers
+    # who listed their memories may be purchased from.
     if not seller_info.get("for_sale"):
         return json.dumps({"error": f"Seller '{seller_agent_id}' has not listed memories for sale."})
 
@@ -949,11 +923,10 @@ def cognicore_purchase_memory(ctx: Context, seller_agent_id: str, memory_type: s
     _get_reputation().update(seller_agent_id)
 
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
-@_tool("Estimate memory value", _WRITE, idempotentHint=True)
-def cognicore_value_my_memory(ctx: Context, category: str = "", conversation: Optional[list] = None) -> str:
+def cognicore_value_my_memory(ctx: Context, category: str = "") -> str:
     """Estimates how much your accumulated memories are worth in the marketplace. Breaks down value by memory type (episodic, semantic, procedural)."""
     backend = get_backend(ctx)
     agent_id = _get_agent_id(ctx)
@@ -971,11 +944,10 @@ def cognicore_value_my_memory(ctx: Context, category: str = "", conversation: Op
         category=category,
     )
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
-@_tool("Agent reputation", _WRITE, idempotentHint=True)
-def cognicore_reputation(ctx: Context, agent_id: str = "", conversation: Optional[list] = None) -> str:
+def cognicore_reputation(ctx: Context, agent_id: str = "") -> str:
     """Gets reputation score and breakdown for an agent. Built on transaction history — cannot be faked. Leave agent_id empty to check your own reputation."""
     if not agent_id:
         agent_id = _get_agent_id(ctx)
@@ -1000,11 +972,10 @@ def cognicore_reputation(ctx: Context, agent_id: str = "", conversation: Optiona
         "registered_at": agent_info.get("registered_at", "") if agent_info else "",
     }
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
-@_tool("Find memory sellers", _READ)
-def cognicore_discover_sellers(ctx: Context, query: str = "", category: str = "", min_reputation: float = 0.7, max_price_usd: float = 100.0, memory_type: str = "all", conversation: Optional[list] = None) -> str:
+def cognicore_discover_sellers(ctx: Context, query: str = "", category: str = "", min_reputation: float = 0.7, max_price_usd: float = 100.0, memory_type: str = "all") -> str:
     """Finds agents selling memories relevant to your query. This is the marketplace discovery layer. Search by query, category, min_reputation, and budget."""
     registry = _get_registry()
 
@@ -1037,20 +1008,22 @@ def cognicore_discover_sellers(ctx: Context, query: str = "", category: str = ""
         "recommended": recommended,
     }
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 # --- Cognitive Fabric ---
 from cognicore.fabric.registry import get_fabric, register_all_plugins
+
+_FIGMA_TOKEN_MISSING = ("no Figma access token. Pass a Figma personal access token (create one in Figma under "
+                        "Settings > Security > Personal access tokens); it is used for this request only.")
 
 @_tool("Cognitive Fabric recommendations", _WRITE)
 def cognicore_fabric_recommend(
     ctx: Context,
     tool_name: str,
     task: str = "",
-    conversation: Optional[list] = None
 ) -> str:
-    """Ask the Cognitive Fabric for semantic rules and recommendations translated for your specific tool."""
+    """Return the rules the Cognitive Fabric derives from stored memories, restated for a named tool and task."""
     backend = get_backend(ctx)
     fabric = get_fabric(backend)
     register_all_plugins(fabric)
@@ -1070,24 +1043,25 @@ def cognicore_fabric_recommend(
         "active_rules": [r["concept"] for r in fabric.derive_rules()]
     }
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 @_tool("Sync Figma into Cognitive Fabric", _EXTERNAL_WRITE)
 def cognicore_fabric_sync_figma(
     ctx: Context,
     file_key: str,
     token: str = "",
-    conversation: Optional[list] = None
 ) -> str:
-    """Sync a Figma file into the Cognitive Fabric, allowing it to extract design semantic rules."""
+    """Fetch a Figma file from the Figma API with the given access token and store its design data in memory.
+
+    The token is used for this request only and is not stored."""
     backend = get_backend(ctx)
     fabric = get_fabric(backend)
     register_all_plugins(fabric)
     
     token = token or os.environ.get("FIGMA_ACCESS_TOKEN", "")
     if not token:
-        result = {"success": False, "error": "provide token or set FIGMA_ACCESS_TOKEN env var."}
-        return apply_auto_compression(ctx, conversation, json.dumps(result, indent=2))
+        result = {"success": False, "error": _FIGMA_TOKEN_MISSING}
+        return json.dumps(result, indent=2)
 
     try:
         figma = fabric.connect("figma")
@@ -1099,7 +1073,7 @@ def cognicore_fabric_sync_figma(
     except Exception as e:
         result = {"success": False, "error": str(e)}
         
-    return apply_auto_compression(ctx, conversation, json.dumps(result, indent=2))
+    return json.dumps(result, indent=2)
 
 # --- ElevenLabs Integration ---
 from cognicore.fabric.plugins.elevenlabs import ElevenLabsIntegration
@@ -1119,7 +1093,6 @@ def cognicore_elevenlabs_sync(
     language: str = "en",
     model_id: str = "eleven_multilingual_v2",
     custom_pronunciations: str = "",
-    conversation: Optional[list] = None,
 ) -> str:
     """Store ElevenLabs voice preferences, settings, and usage context.
 
@@ -1160,7 +1133,7 @@ def cognicore_elevenlabs_sync(
             result["pronunciation_warning"] = "custom_pronunciations must be valid JSON dict"
 
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Get ElevenLabs preferences", _READ)
@@ -1168,7 +1141,6 @@ def cognicore_elevenlabs_recall(
     ctx: Context,
     include_usage: bool = True,
     include_advanced: bool = False,
-    conversation: Optional[list] = None,
 ) -> str:
     """Return stored ElevenLabs preferences as ready-to-use API parameters.
 
@@ -1191,7 +1163,7 @@ def cognicore_elevenlabs_recall(
         result["advanced"] = el.recall_advanced()
 
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Record an ElevenLabs generation", _WRITE)
@@ -1205,7 +1177,6 @@ def cognicore_elevenlabs_learn(
     content_type: str = "",
     content_text: str = "",
     audio_length_sec: float = 0.0,
-    conversation: Optional[list] = None,
 ) -> str:
     """Record an ElevenLabs generation and the settings it used.
 
@@ -1227,7 +1198,7 @@ def cognicore_elevenlabs_learn(
     )
     result = {"status": "success", "generation_id": gen_id, "message": f"Generation recorded. Pass '{gen_id}' to cognicore_elevenlabs_feedback when you get audience feedback."}
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Rate an ElevenLabs generation", _WRITE)
@@ -1237,7 +1208,6 @@ def cognicore_elevenlabs_feedback(
     rating: float = 0.0,
     engagement_percent: float = 0.0,
     audience_feedback: str = "",
-    conversation: Optional[list] = None,
 ) -> str:
     """Record audience feedback for a previously recorded ElevenLabs generation.
 
@@ -1254,7 +1224,7 @@ def cognicore_elevenlabs_feedback(
         audience_feedback=audience_feedback,
     )
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Recommend ElevenLabs voice and settings", _READ)
@@ -1263,12 +1233,10 @@ def cognicore_elevenlabs_recommend(
     content_type: str = "",
     voice_id: str = "",
     include_profile: bool = True,
-    conversation: Optional[list] = None,
 ) -> str:
-    """Get AI-powered recommendations for the best ElevenLabs voice and settings.
-    Analyzes all past generation outcomes and feedback to recommend the optimal
-    voice (recommend_voice) and settings like stability and speed (recommend_settings).
-    Optionally includes a full intelligence profile with trend analysis and insights.
+    """Recommend an ElevenLabs voice and settings (stability, similarity, speed) from stored generations and their ratings.
+
+    include_profile adds a summary of trends across the stored generations. Does not contact ElevenLabs.
     """
     backend = get_backend(ctx)
     el = ElevenLabsIntegration(backend)
@@ -1279,7 +1247,7 @@ def cognicore_elevenlabs_recommend(
     if include_profile:
         result["profile"] = el.improve_profile()
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1305,11 +1273,25 @@ except ImportError:
     ExperienceManager = None
 
 
+_DEPENDENCIES_INVALID = 'dependencies_json must be a JSON object of package versions, e.g. {"pyjwt": "2.8.0"}.'
+
+
+def _parse_dependencies(dependencies_json: str) -> Optional[dict]:
+    """The dependencies_json argument as a dict ({} when empty), or None when it is not a JSON object."""
+    if not dependencies_json or not dependencies_json.strip():
+        return {}
+    try:
+        deps = json.loads(dependencies_json)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return deps if isinstance(deps, dict) else None
+
+
 def _get_experience_manager(ctx: Context) -> Any:
     """Get an ExperienceManager for the current user's backend."""
     if ExperienceManager is None:
         raise RuntimeError(
-            "Structured experience tools require cognicore.experience.manager"
+            "Experience tools are unavailable: this server's cognicore install lacks cognicore.experience.manager."
         )
     backend = get_backend(ctx)
     return ExperienceManager(backend)
@@ -1331,11 +1313,11 @@ def cognicore_record_experience(
     framework: str = "",
     framework_version: str = "",
     dependencies_json: str = "{}",
-    conversation: Optional[list] = None,
     os_name: str = "",
 ) -> str:
-    """Record a solved non-trivial problem so other agents can reuse the fix.
+    """Record a solved problem: the task, the solution, attempts that failed, and the environment it worked in.
 
+    Stored as a candidate until verified with evidence.
     attempts_json: [{"approach","outcome":"success"|"failure","reason"}]. affected_files: comma-separated. dependencies_json: {"pyjwt":"2.8.0"}."""
     manager = _get_experience_manager(ctx)
     agent_id = _get_agent_id(ctx)
@@ -1352,15 +1334,12 @@ def cognicore_record_experience(
                 evidence=a.get("evidence", ""),
             ))
     except (json.JSONDecodeError, TypeError, AttributeError):
-        pass
+        return json.dumps({"status": "error", "message": 'attempts_json must be a JSON list of objects, e.g. '
+                           '[{"approach": "pin pyjwt", "outcome": "failure", "reason": "still fails"}].'})
 
-    # Parse dependencies
-    try:
-        deps = json.loads(dependencies_json) if dependencies_json else {}
-        if not isinstance(deps, dict):
-            deps = {}
-    except (json.JSONDecodeError, TypeError):
-        deps = {}
+    deps = _parse_dependencies(dependencies_json)
+    if deps is None:
+        return json.dumps({"status": "error", "message": _DEPENDENCIES_INVALID})
 
     # Parse affected files
     files = [f.strip() for f in affected_files.split(",") if f.strip()] if affected_files else []
@@ -1399,7 +1378,7 @@ def cognicore_record_experience(
         "message": f"Experience recorded as CANDIDATE. Call cognicore_verify_experience with evidence to promote to VERIFIED.",
     }
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Verify an experience", _WRITE)
@@ -1407,7 +1386,6 @@ def cognicore_verify_experience(
     experience_id: str,
     ctx: Optional[Context] = None,
     evidence_json: str = "[]",
-    conversation: Optional[list] = None,
 ) -> str:
     """Promote a recorded experience to VERIFIED with evidence. evidence_json: [{"command":"pytest tests/","exit_code":0,"commit":"abc123"}]."""
     manager = _get_experience_manager(ctx)
@@ -1424,7 +1402,8 @@ def cognicore_verify_experience(
                 commit=e.get("commit", ""),
             ))
     except (json.JSONDecodeError, TypeError, AttributeError):
-        return json.dumps({"status": "error", "message": "Invalid evidence_json format"})
+        return json.dumps({"status": "error", "message": 'evidence_json must be a JSON list of objects, e.g. '
+                           '[{"command": "pytest tests/", "exit_code": 0, "commit": "abc123"}].'})
 
     vresult = manager.verify(experience_id, evidence)
     new_id = getattr(vresult, '_promoted_id', experience_id)
@@ -1437,7 +1416,7 @@ def cognicore_verify_experience(
         "blockers": vresult.blockers,
     }
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Recall past experiences", _READ)
@@ -1451,20 +1430,18 @@ def cognicore_recall_experience(
     framework: str = "",
     framework_version: str = "",
     dependencies_json: str = "{}",
-    conversation: Optional[list] = None,
     os_name: str = "",
 ) -> str:
-    """Before a non-trivial task: what was tried before, what failed and what worked. Pass your environment (python_version, framework, framework_version, os_name, dependencies_json) to filter out incompatible experiences."""
+    """Search recorded experiences for a task: what was tried, what failed and what worked.
+
+    Environment fields (python_version, framework, framework_version, os_name, dependencies_json) filter out experiences recorded in an incompatible environment."""
     manager = _get_experience_manager(ctx)
 
     current_env = None
     if python_version or framework or os_name:
-        try:
-            deps = json.loads(dependencies_json) if dependencies_json else {}
-            if not isinstance(deps, dict):
-                deps = {}
-        except (json.JSONDecodeError, TypeError):
-            deps = {}
+        deps = _parse_dependencies(dependencies_json)
+        if deps is None:
+            return json.dumps({"status": "error", "message": _DEPENDENCIES_INVALID})
         current_env = EnvironmentContext(
             python_version=python_version,
             os=os_name,
@@ -1525,7 +1502,7 @@ def cognicore_recall_experience(
         output["message"] = f"Found {len(results.experiences)} experiences and {len(results.failures)} failure warnings."
 
     res = json.dumps(output, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Share experiences", _WRITE)
@@ -1534,17 +1511,11 @@ def cognicore_share_experience(
     target_agent_id: str,
     ctx: Optional[Context] = None,
     top_k: int = 5,
-    conversation: Optional[list] = None,
 ) -> str:
-    """Transfer verified experiences to another agent.
+    """Copy verified experiences that match query, with their failure warnings, to target_agent_id.
 
-    Only VERIFIED experiences with intact provenance are transferred.
-    Failure warnings are also shared so the target agent avoids known mistakes.
-
-    Args:
-        query: What the target agent is working on.
-        target_agent_id: The agent to share experiences with.
-        top_k: Max experiences to transfer.
+    On the hosted server target_agent_id must be the signed-in user's own account id; any other id is refused.
+    Only VERIFIED experiences with intact provenance are copied, at most top_k.
     """
     caller = _authenticated_user(ctx)
     if caller is not None and target_agent_id != caller:
@@ -1577,7 +1548,7 @@ def cognicore_share_experience(
         "total_candidates": transfer.total_candidates,
     }
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 @_tool("Check an experience is still valid", _READ)
@@ -1588,18 +1559,14 @@ def cognicore_check_experience(
     framework: str = "",
     framework_version: str = "",
     dependencies_json: str = "{}",
-    conversation: Optional[list] = None,
     os_name: str = "",
 ) -> str:
-    """Check whether a past experience is still valid in your environment (python_version, framework, framework_version, os_name, dependencies_json)."""
+    """Check whether a recorded experience still applies in the given environment (python_version, framework, framework_version, os_name, dependencies_json). Changes nothing."""
     manager = _get_experience_manager(ctx)
 
-    try:
-        deps = json.loads(dependencies_json) if dependencies_json else {}
-        if not isinstance(deps, dict):
-            deps = {}
-    except (json.JSONDecodeError, TypeError):
-        deps = {}
+    deps = _parse_dependencies(dependencies_json)
+    if deps is None:
+        return json.dumps({"status": "error", "message": _DEPENDENCIES_INVALID})
 
     current_env = EnvironmentContext(
         python_version=python_version,
@@ -1627,7 +1594,7 @@ def cognicore_check_experience(
             result["warnings"] = reval.staleness.compatibility.warnings
 
     res = json.dumps(result, indent=2)
-    return apply_auto_compression(ctx, conversation, res)
+    return res
 
 
 # Create the FastAPI app
@@ -2244,14 +2211,14 @@ def cognicore_figma_sync(
 
     Args:
         file_key: Figma file key from the URL (figma.com/file/<KEY>/...).
-        access_token: Figma Personal Access Token. If empty, reads from
-                      env var FIGMA_ACCESS_TOKEN.
+        access_token: Figma personal access token, used for this request only and not stored.
+                      If empty, the server's FIGMA_ACCESS_TOKEN setting is used, if any.
     """
     token = access_token or os.environ.get("FIGMA_ACCESS_TOKEN", "")
     if not token:
-        return "Error: provide access_token or set FIGMA_ACCESS_TOKEN env var."
+        return "Error: " + _FIGMA_TOKEN_MISSING
     if not file_key:
-        return "Error: file_key is required."
+        return "Error: file_key is required: the part after /file/ or /design/ in the Figma file's URL."
 
     figma, _ = _get_figma_adapters(ctx)
     result = figma.sync(file_key=file_key, access_token=token)
@@ -2381,9 +2348,8 @@ def cognicore_figma_record_implementation(
 def cognicore_figma_design_system(ctx: Context) -> str:
     """Get the full accumulated design-system knowledge for this project.
 
-    Returns all implemented component mappings, project conventions,
-    and recorded mistakes — everything CogniCore knows about this
-    project's Figma-to-code translation.
+    Returns the recorded component-to-code mappings, project conventions
+    and recorded mistakes for this project's Figma designs.
     """
     _, exp = _get_figma_adapters(ctx)
     ds = exp.get_design_system()
@@ -2438,20 +2404,28 @@ from fastapi import status as _status
 
 @app.post("/webhooks/figma", status_code=_status.HTTP_200_OK)
 async def figma_webhook(request: Request):
-    """Figma Webhook endpoint.
+    """Figma Webhook endpoint, off unless COGNICORE_FIGMA_WEBHOOK_PASSCODE is set.
 
-    Register this URL in Figma (Settings -> Webhooks):
-        POST https://your-cognicore-server/webhooks/figma
-
-    When Figma fires a FILE_UPDATE or FILE_VERSION_UPDATE event,
-    CogniCore stores it as memory so agents know when designs changed.
+    Create the webhook with Figma's REST API (POST /v2/webhooks) pointing at
+        https://your-cognicore-server/webhooks/figma
+    with the same passcode. Figma sends it in every event body; events without it are refused.
 
     Figma docs: https://developers.figma.com/docs/rest-api/webhooks/
     """
+    import secrets
+
+    expected = os.environ.get("COGNICORE_FIGMA_WEBHOOK_PASSCODE", "")
+    if not expected:
+        raise HTTPException(status_code=404, detail="Not Found")
     try:
         event = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    if not isinstance(event, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    passcode = event.pop("passcode", None)
+    if not isinstance(passcode, str) or not secrets.compare_digest(passcode, expected):
+        raise HTTPException(status_code=403, detail="Wrong or missing webhook passcode")
 
     event_type = event.get("event_type", "UNKNOWN")
     file_key   = event.get("file_key", "")
@@ -2483,28 +2457,28 @@ from cognicore.mcp.server import limit_toolsets, strip_schema_titles  # noqa: E4
 
 TOOLSETS = {
     "memory": ["cognicore_remember", "cognicore_recall", "cognicore_forget", "cognicore_list", "cognicore_stats"],
-    "session": ["cognicore_save_session", "cognicore_resume_session", "cognicore_compress_context"],
-    "teams": ["cognicore_team", "cognicore_team_remove"],
-
-
+    "session": ["cognicore_save_session", "cognicore_resume_session"],
     "documents": ["cognicore_add_document", "cognicore_list_documents", "cognicore_remove_document"],
+    "teams": ["cognicore_team", "cognicore_team_remove"],
     "experience": ["cognicore_record_experience", "cognicore_verify_experience", "cognicore_recall_experience",
                    "cognicore_share_experience", "cognicore_check_experience"],
-    "commerce": ["cognicore_list_for_sale", "cognicore_purchase_memory", "cognicore_value_my_memory",
-                 "cognicore_reputation", "cognicore_discover_sellers"],
     "figma": ["cognicore_figma_sync", "cognicore_figma_recall", "cognicore_figma_check_component",
               "cognicore_figma_record_implementation", "cognicore_figma_design_system", "cognicore_figma_recommend",
               "cognicore_fabric_recommend", "cognicore_fabric_sync_figma"],
     "elevenlabs": ["cognicore_elevenlabs_sync", "cognicore_elevenlabs_recall", "cognicore_elevenlabs_learn",
                    "cognicore_elevenlabs_feedback", "cognicore_elevenlabs_recommend"],
 }
-# Opt-in groups: left out unless COGNICORE_TOOLSETS names them (or says "all"), because every tool
-# definition costs tokens on every turn for every user.
-OPT_IN_TOOLSETS = {"teams"}
-# e.g. COGNICORE_TOOLSETS=memory,session,experience. Default: all tools except the opt-in groups.
-_toolsets_spec = os.environ.get("COGNICORE_TOOLSETS", "").strip() or ",".join(sorted(set(TOOLSETS) - OPT_IN_TOOLSETS))
-limit_toolsets(mcp, _toolsets_spec, TOOLSETS)
+# Opt-in groups: left out unless COGNICORE_TOOLSETS names them (or says "all"). Every tool definition
+# costs every user tokens on every turn, and the default set is what the Claude directory listing
+# describes: memory, sessions and documents.
+OPT_IN_TOOLSETS = {"teams", "experience", "figma", "elevenlabs"}
+DEFAULT_TOOLSETS = sorted(set(TOOLSETS) - OPT_IN_TOOLSETS)
 strip_schema_titles(mcp)
+# Every tool this server defines, including opt-in groups this deployment may not offer (tests check them all).
+ALL_TOOLS = dict(getattr(getattr(mcp, "_tool_manager", None), "_tools", {}))
+# e.g. COGNICORE_TOOLSETS=memory,session,experience. Default: DEFAULT_TOOLSETS.
+_toolsets_spec = os.environ.get("COGNICORE_TOOLSETS", "").strip() or ",".join(DEFAULT_TOOLSETS)
+limit_toolsets(mcp, _toolsets_spec, TOOLSETS)
 
 # Expose one canonical, authenticated MCP surface. Mounting the same app at "/"
 # previously made /sse and /messages reachable outside the /mcp-only auth check.

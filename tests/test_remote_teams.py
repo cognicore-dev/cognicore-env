@@ -141,7 +141,7 @@ def test_forget_follows_roles(acme):
     assert "needs the owner or editor role" in remote.cognicore_forget(bob_id, _ctx(CAROL))
     assert remote.cognicore_forget(bob_id, _ctx(BOB)) == "OK"
     assert remote.cognicore_forget(alice_id, _ctx(ALICE)) == "OK"
-    assert remote.cognicore_forget(alice_id, _ctx(ALICE)) == "Not found"
+    assert remote.cognicore_forget(alice_id, _ctx(ALICE)).startswith("Not found")
 
 
 def test_audit_log_records_who_did_what(acme):

@@ -9,6 +9,14 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- **The hosted MCP server offers 10 tools by default: memory, session and documents.** These are `cognicore_remember`, `cognicore_recall`, `cognicore_forget`, `cognicore_list`, `cognicore_stats`, `cognicore_save_session`, `cognicore_resume_session`, `cognicore_add_document`, `cognicore_list_documents` and `cognicore_remove_document`. No hosted tool accepts the conversation: `cognicore_save_session` stores only the `handoff_json`, `goal` and `current_state` it is given, and returns an error when all three are empty. Tool descriptions say only what each tool does, and the server's instructions ask the model to recall when the request needs it and to save only when the user asks or agrees. The `cognicore-memory` plugin is now 1.2.0 and matches this. The local stdio server and the `cognicore` plugin are unchanged.
+- **Opt-in tool groups on the hosted server: `experience`, `figma`, `elevenlabs` and `teams`.** Whoever runs the server can offer them by listing them in the `COGNICORE_TOOLSETS` environment variable (or setting `all`), for example when self-hosting. Users cannot turn them on from their AI app, and `mcp.cognicoree.tech` does not offer them.
+
+### Removed
+- **Conversation collection on the hosted server.** The `conversation` parameter is gone from every hosted tool, and so is the automatic save of conversations over about 150,000 tokens. `cognicore_compress_context` is no longer offered by the hosted server; it remains in the local stdio server.
+- **Marketplace tools on the hosted server.** `cognicore_list_for_sale`, `cognicore_purchase_memory`, `cognicore_value_my_memory`, `cognicore_reputation` and `cognicore_discover_sellers` are no longer registered, so no `COGNICORE_TOOLSETS` value offers them. The code stays in the repository.
+
 ### Fixed
 - **The Claude Desktop config in the docs never started the server.** `docs/claude-desktop-extension.md` and `plugins/claude-desktop-extension/README.md` passed `cognicore-env[extension]` to `uvx` without `--from`, so uvx looked for a `cognicore-env` executable that the package doesn't have. If you copied that config, replace its `args` with `["--from", "cognicore-env[extension]==0.13.0", "cognicore-extension"]` and restart Claude Desktop.
 

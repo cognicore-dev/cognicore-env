@@ -4,11 +4,9 @@ Clients use the hints to decide when to ask the user before a call, and the
 Claude connector directory requires a title plus readOnlyHint/destructiveHint
 on every tool. A new tool without them fails here.
 """
-import asyncio
+from hosted_tools import all_tools
 
-from cognicore.connectors import remote
-
-TOOLS = {t.name: t for t in asyncio.run(remote.mcp.list_tools())}
+TOOLS = all_tools()  # opt-in toolsets included
 
 
 def test_every_tool_has_title_and_hints():
@@ -31,7 +29,7 @@ def test_deleting_tools_are_marked_destructive():
 
 def test_writing_tools_are_not_marked_read_only():
     for name in ("cognicore_remember", "cognicore_save_session", "cognicore_record_experience",
-                 "cognicore_purchase_memory", "cognicore_share_experience", "cognicore_figma_sync"):
+                 "cognicore_share_experience", "cognicore_figma_sync", "cognicore_add_document"):
         assert TOOLS[name].annotations.readOnlyHint is False, name
 
 

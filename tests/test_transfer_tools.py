@@ -1,14 +1,30 @@
-"""The MCP tools for session transfer keep their old parameters; new ones are optional."""
+"""The MCP tools for session transfer keep their old parameters; new ones are optional.
+
+The hosted server takes no conversation transcript, so its session tools have no
+``conversation`` parameter and it has no compress tool; the local server keeps both.
+"""
 import pytest
 
 OLD_PARAMS = {
-    "cognicore_save_session": {"conversation", "session_name"},
-    "cognicore_resume_session": {"query", "last_n_sessions", "include_action_items"},
-    "cognicore_compress_context": {"conversation", "keep_last_n"},
+    "local": {
+        "cognicore_save_session": {"conversation", "session_name"},
+        "cognicore_resume_session": {"query", "last_n_sessions", "include_action_items"},
+        "cognicore_compress_context": {"conversation", "keep_last_n"},
+    },
+    "remote": {
+        "cognicore_save_session": {"session_name"},
+        "cognicore_resume_session": {"query", "last_n_sessions", "include_action_items"},
+    },
 }
 NEW_OPTIONAL = {
-    "cognicore_save_session": {"agent", "goal", "current_state", "environment_json", "handoff_json", "conversation"},
-    "cognicore_resume_session": {"max_tokens", "format", "session_id", "section", "environment_json"},
+    "local": {
+        "cognicore_save_session": {"agent", "goal", "current_state", "environment_json", "handoff_json", "conversation"},
+        "cognicore_resume_session": {"max_tokens", "format", "session_id", "section", "environment_json"},
+    },
+    "remote": {
+        "cognicore_save_session": {"agent", "goal", "current_state", "environment_json", "handoff_json"},
+        "cognicore_resume_session": {"max_tokens", "format", "session_id", "section", "environment_json"},
+    },
 }
 
 
@@ -21,8 +37,10 @@ def test_mcp_tools_keep_old_parameters_and_new_ones_are_optional(server, monkeyp
     import asyncio
 
     if server == "remote":
-        remote = pytest.importorskip("cognicore.connectors.remote")
-        schemas = _schemas(asyncio.run(remote.mcp.list_tools()))
+        pytest.importorskip("cognicore.connectors.remote")
+        from hosted_tools import all_tools
+
+        schemas = _schemas(all_tools().values())  # experience tools are opt-in
         exp = schemas["cognicore_record_experience"]
         assert "os_name" in exp["properties"] and "os_name" not in exp.get("required", [])
         for name in ("cognicore_recall_experience", "cognicore_check_experience"):
@@ -33,9 +51,9 @@ def test_mcp_tools_keep_old_parameters_and_new_ones_are_optional(server, monkeyp
 
         monkeypatch.setenv("COGNICORE_DATA_DIR", str(tmp_path))
         schemas = _schemas(asyncio.run(mcp_server.create_mcp_server().list_tools()))
-    for name, params in OLD_PARAMS.items():
+    for name, params in OLD_PARAMS[server].items():
         assert params <= set(schemas[name]["properties"]), name
-    for name, params in NEW_OPTIONAL.items():
+    for name, params in NEW_OPTIONAL[server].items():
         props, required = set(schemas[name]["properties"]), set(schemas[name].get("required", []))
         assert params <= props and not (params & required), name
 
@@ -109,6 +127,7 @@ def test_toolsets_groups_cover_every_hosted_tool():
     opt_in = {name for group in remote.OPT_IN_TOOLSETS for name in remote.TOOLSETS[group]}
     assert listed == grouped - opt_in  # a new tool must be put in a group; opt-in groups are off by default
     assert opt_in and not opt_in & listed
+    assert set(remote.ALL_TOOLS) == grouped  # every defined tool, opt-in or not, is in a group
 
 
 @pytest.mark.parametrize("spec,kept", [
@@ -134,11 +153,12 @@ def test_limit_toolsets(spec, kept):
 
 def test_hosted_toolset_token_cost(monkeypatch):
     """Report what a memory-only hosted server costs per turn (kept as a regression bound)."""
-    import asyncio
     import json
 
     remote = pytest.importorskip("cognicore.connectors.remote")
-    tools = asyncio.run(remote.mcp.list_tools())
+    from hosted_tools import all_tools
+
+    tools = all_tools().values()
     keep = set(remote.TOOLSETS["memory"] + remote.TOOLSETS["session"] + remote.TOOLSETS["experience"])
     cost = sum(len(json.dumps({"name": t.name, "description": t.description, "input_schema": t.inputSchema}))
                for t in tools if t.name in keep) // 4

@@ -1,6 +1,6 @@
 # CogniCore Privacy Policy
 
-**Effective date:** 24 November 2026
+**Effective date:** 5 December 2026
 
 This policy explains what data the hosted CogniCore service collects, how it is used, and the choices you have. It covers the hosted MCP server at `https://mcp.cognicoree.tech`, which is what you use when you connect CogniCore to Claude, ChatGPT or another AI app.
 
@@ -10,7 +10,7 @@ It does **not** cover the open-source `cognicore-env` Python package when you ru
 
 Historical ChatGPT archives imported through the Retrospective Memory Engine live in a separate SQLite database. When you explicitly enable history sync, the hosted service stores a copy of the archive as imported in your signed-in account so your other devices can restore it. This includes source messages, derived claims, attachment references, and verification receipts. [History sync, redaction, and deletion](docs/history.md#sync-history-across-devices)
 
-- You sign in with Google or GitHub. With Google we receive **your Google account ID only**, not your name, email, contacts, Drive or any other Google data. With GitHub we receive your **GitHub user ID and username** only, not your email, repositories or private data.
+- You sign in with Google or GitHub. With Google we receive **your Google account ID only**, not your name, email, contacts, Drive or any other Google data. With GitHub we keep your **GitHub user ID and username** only, not your email, repositories or private data.
 - We store **what you ask CogniCore to remember**, in a database that belongs to your account alone.
 - We **do not sell** your data, show ads, use analytics trackers, or use your data to train AI models.
 - You can delete individual memories at any time, and ask us to delete everything.
@@ -21,21 +21,23 @@ Historical ChatGPT archives imported through the Retrospective Memory Engine liv
 
 *If you sign in with Google:* we ask Google only to confirm who you are (the `openid` permission), not for your name, email address, profile picture, contacts, Drive or any other data. Google tells us one thing: the numeric ID of your Google account, which does not reveal your name or email address. Your account inside CogniCore is identified as `google:<that ID>`. Google also gives us temporary tokens during sign-in; we use them once to confirm the ID and do not store them.
 
-*If you sign in with GitHub:* We request no GitHub permissions beyond your public profile, and we read two things: your numeric GitHub user ID and your username. Your account inside CogniCore is identified as `github:<your user ID>`. GitHub gives us a temporary access token during sign-in; we use it once to read your ID and username, and do not store it.
+*If you sign in with GitHub:* We request no GitHub permissions beyond your public profile. GitHub returns that public profile, and we keep two things from it: your numeric GitHub user ID and your username. Your account inside CogniCore is identified as `github:<your user ID>`. GitHub gives us a temporary access token during sign-in; we use it once to read your ID and username, and do not store it.
 
 **2. What you store through CogniCore's tools.** This is the content the service exists to keep for you, for example:
 
-- facts and notes you ask it to remember, and saved session summaries
-- recorded experiences and outcomes of tasks
-- design data synced from a Figma file you choose (styles, components, variables)
-- voice preferences you give for ElevenLabs (voice ID and settings; we do not contact ElevenLabs)
-- memories you choose to list on the CogniCore marketplace (see "Sharing" below)
+- facts and notes you ask it to remember
+- session handoffs your AI app saves for you: the goal, current state, decisions, open tasks and facts it writes, not the conversation itself
+- documents you add (PDF, image, text or Markdown files), split into sections. Text in images and scanned pages is read on our server; documents are not sent to any other service. If you attach a file in ChatGPT, our server downloads it from OpenAI's file storage.
+
+The hosted service no longer offers its experience, Figma and ElevenLabs tools. Anything you stored with them earlier (recorded experiences, Figma design data, ElevenLabs voice preferences) stays in your account until you delete it or ask us to.
+
+Two other features were removed. Session summaries that the hosted service saved automatically from long conversations remain in your account until you delete them: ask your AI app to recall them (they are labelled `conversation_summary`) and to forget them by ID, or ask us. Marketplace profiles and listings created before the marketplace was removed (your account ID, memory counts and categories, reputation, prices and any purchase records) remain on the server until you ask us to delete them; there is no longer a tool to remove them.
 
 **Sessions synced from your computer, if you turn sync on.** If you run `cognicore login` on your computer, the CogniCore plugin for Claude Code and Codex also uploads each session's handoff to your account. That's the goal, current state, open tasks, decisions with their reasons, facts, exact values such as ticket IDs and versions, the paths of files mentioned, and the project folder's path. It is not the transcript. Secrets detected in it are redacted on your computer and again on our server. Until you sign in this way, the plugin sends us nothing. `cognicore logout` stops it.
 
 **Project context stays on your computer.** `.cognicore/context.md` is a file in your repository, and each item in it records the date, who added it (your git `user.name`, or the agent's name) and the session it came from. Suggested items waiting for you to accept them are kept in `~/.cognicore/mcp/project_suggestions.json`, with a short hash of each item you accepted or dismissed so it isn't suggested again. Neither is uploaded to us. The file reaches other people only if you commit and push it.
 
-**3. Long conversations, in one case.** Some tools accept the current conversation so they can keep it within the AI app's limits. If a conversation sent this way is longer than about 150,000 tokens, the older part is compressed into a summary and **saved to your memory**, so it can be recalled later. Shorter conversations are not stored.
+**3. Not your conversations.** No CogniCore tool accepts your conversation or its transcript. The server receives only the arguments your AI app passes when it calls a tool, such as the text of a memory to save or a search query. The one exception is history sync, described at the top: if you turn it on, the ChatGPT archives you import, including their messages, are stored in your account.
 
 **4. Technical data.** Server logs: our web server and app record the IP address, time, requested address, status code and any errors for each request. We keep them on our own server for up to 14 days to run and secure the service. We set one short-lived sign-in cookie (up to 10 minutes) and no analytics or advertising cookies.
 
@@ -51,20 +53,18 @@ We do not sell your data, use it for advertising, or use it to train AI models.
 
 ## Where it is stored, and who can see it
 
-Your memories are kept in a separate database for your account, named with a one-way hash of your account ID. Other users cannot read it. Marketplace profiles, transfer records and reputation scores are the exception: they are kept in one database shared by the service, because other users need to see them. The service runs on servers operated by our hosting provider (currently Microsoft Azure, in South Korea), so your data may be stored and processed outside your country.
+Your memories are kept in a separate database for your account, named with a one-way hash of your account ID. Other users cannot read it. The service runs on servers operated by our hosting provider (currently Microsoft Azure, in South Korea), so your data may be stored and processed outside your country.
 
 ## Sharing
 
 We share data only in these cases:
 
-- **Marketplace, when you use it.** Using the marketplace tools (listing, valuing memories or checking reputation) creates a marketplace profile: your account ID, when it was created, your categories, whether you are selling, your reputation score and a record of transfers. Other signed-in users can see this profile. Memories you list can be found and copied by other signed-in users. Prices shown are estimates only: no money changes hands and we collect no payment details. To stop selling, email us. Copies another user has already received stay in their account even if you later delete yours.
 - **The AI app you use.** Results of the tools you call are returned to the app you connected (such as Claude or ChatGPT), and that app's own privacy policy applies to them.
 - **Services that run CogniCore:**
   - Google and GitHub, for sign-in, depending on which you choose
   - our hosting provider (currently Microsoft Azure), which stores the data and runs the server
   - Cloudflare, which provides the domain name service for `cognicoree.tech` and hosts the website at <https://cognicoree.tech>
-- **Sarvam AI (India), for synced sessions, when the server has it turned on.** To shorten long synced sessions, our server may send the summary part of a session's handoff to Sarvam AI to be rewritten. That's the goal, state, decisions, open tasks, facts and file paths, after secrets are redacted. It is not the transcript. The shorter version replaces it in your account, and every ID, version and path must still match the original. Sarvam's own privacy policy applies to that request. Sessions you save directly in claude.ai or another app are not sent. The request is sent over an encrypted (HTTPS) connection and obvious secrets such as keys and tokens are removed first; Sarvam receives the remaining text in readable form to produce the summary.
-- **Figma, when you ask.** If you sync a Figma file, the Figma access token you provide is sent to Figma for that request only. We do not store it.
+- **Sarvam AI (India), for sessions synced with `cognicore login`.** The hosted service currently uses Sarvam AI to shorten long synced sessions. When a session synced from your computer has a long handoff (about 3,000 tokens or more), our server sends the summary part of it to Sarvam AI to be rewritten: the goal, state, decisions, open tasks, facts and file paths, after secrets are redacted, up to about 6,000 tokens. It is not the transcript. The shorter version replaces it in your account, and every ID, version and path must still match the original. Sarvam's own privacy policy applies to that request. Tool calls made directly in claude.ai, ChatGPT or another AI app, including sessions saved there, are never sent to Sarvam AI. The request is sent over an encrypted (HTTPS) connection and obvious secrets such as keys and tokens are removed first; Sarvam receives the remaining text in readable form to produce the summary.
 - **When required by law**, or to protect the service and its users from abuse.
 
 ## How long we keep it
@@ -78,7 +78,7 @@ If we shut the service down, we will delete the stored data.
 
 ## Your choices
 
-- **Delete a memory:** ask your AI app to forget it (this uses the `cognicore_forget` tool).
+- **Delete a memory or document:** ask your AI app to forget it (this uses the `cognicore_forget` or `cognicore_remove_document` tool).
 - **Delete or export everything:** email us at the address below. If you signed in with GitHub, write from, or mention, that GitHub account. If you signed in with Google, we do not receive your email address and cannot look your account up by it, so tell us and we will work with you to identify the account. We will act on the request within 30 days.
 - **Disconnect:** remove CogniCore in your AI app's connector settings. You can also remove its access in your Google Account under *Security → Your connections to third-party apps & services*, or on GitHub under *Settings → Applications → Authorized OAuth Apps*. Disconnecting stops access but does not delete stored memories; ask us if you want them deleted.
 
