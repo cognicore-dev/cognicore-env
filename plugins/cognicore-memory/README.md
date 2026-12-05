@@ -120,6 +120,9 @@ your own server.
 For memory with no server at all, `pip install cognicore-env` and run the local stdio MCP server —
 see the [README](https://github.com/cognicore-dev/cognicore-env#mcp-server).
 
+For automatic saving and resuming in Claude Code and Codex, see the local
+[`cognicore` plugin](https://github.com/cognicore-dev/cognicore-env/tree/main/plugins/cognicore).
+
 ## License
 
 Apache License 2.0 © CogniCore
