@@ -71,9 +71,21 @@ def _fits_window(text: str, window: int) -> bool:
     return len(_PIECES.findall(text or "")) <= window
 
 
+_SUFFIXES = ("ing", "ed", "es", "s")
+
+
+def _stem(word: str) -> str:
+    """Drop one common ending so the prefix match also finds other forms ("scheduled" -> "schedul*"
+    finds "scheduler", "credentials" -> "credential*"). At least four letters are kept."""
+    for suffix in _SUFFIXES:
+        if word.endswith(suffix) and len(word) - len(suffix) >= 4 and not word.endswith("ss"):
+            return word[:-len(suffix)]
+    return word
+
+
 def _query_terms(query: str) -> list[str]:
-    """The words the hybrid keyword ranking matches on (STOP_WORDS and single letters dropped)."""
-    return [w.lower() for w in re.findall(r"\w+", query) if len(w) > 1 and w.lower() not in STOP_WORDS]
+    """The words the hybrid keyword ranking matches on (STOP_WORDS and single letters dropped), stemmed."""
+    return [_stem(w.lower()) for w in re.findall(r"\w+", query) if len(w) > 1 and w.lower() not in STOP_WORDS]
 
 
 def _coverage(terms: list[str], text: str) -> float:
@@ -727,7 +739,7 @@ class SQLiteMemoryBackend(MemoryBackend):
 
         Matches any query word, not all of them, ignoring STOP_WORDS.
         """
-        words = [w for w in re.findall(r"\w+", query) if len(w) > 1 and w.lower() not in STOP_WORDS]
+        words = _query_terms(query)
         if not words:
             return {}
         # Quoted so FTS5 never parses user text as syntax; prefix-match words of 3+ letters.

@@ -384,3 +384,10 @@ def test_one_shared_common_word_does_not_outrank_a_meaning_match(tmp_path):
     backend.store(_Entry(text="The payments API timeout is 30s"))  # shares only "API"
     assert sb._coverage(sb._query_terms("credentials API keys"), "The payments API timeout is 30s") == 1 / 3
     assert backend.search("credentials API keys", top_k=1)[0].entry.entry_id == answer
+
+
+def test_hybrid_keyword_side_matches_other_word_forms():
+    from cognicore.memory import sqlite_backend as sb
+
+    assert sb._query_terms("where do periodic jobs get scheduled") == ["periodic", "jobs", "schedul"]
+    assert [sb._stem(w) for w in ("access", "uses", "bus", "running")] == ["access", "uses", "bus", "runn"]
