@@ -114,3 +114,12 @@ def test_hosted_remember_reports_repeats_and_updates(tmp_path, monkeypatch):
     assert "replaces id=" in updated
     recall = remote.cognicore_recall("staging deploys", ctx)
     assert "Mondays" in recall and "Fridays" not in recall
+
+
+def test_a_value_updated_twice_shows_the_newest(backend):
+    remember(backend, fact("The payments API timeout is 10s"))
+    remember(backend, fact("The payments API timeout is 30s"))
+    newest, _, _ = remember(backend, fact("The payments API timeout is 45s"))
+    out = compact_search(backend, "payments API timeout", top_k=5)
+    assert [r.entry.text for r in out] == ["The payments API timeout is 45s"]
+    assert str(out[0].entry.entry_id) == newest

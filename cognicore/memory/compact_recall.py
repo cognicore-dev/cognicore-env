@@ -331,20 +331,21 @@ def prefer_current(pool: Sequence[SearchResult], as_of: Optional[float] = None, 
     out: List[SearchResult] = []
     placed = set()
     for r in pool:
-        rid = str(r.entry.entry_id)
-        if rid in placed:
+        # Follow the replacement chain (10s -> 30s -> 45s) as far as it stays in the pool.
+        current, seen = r, {str(r.entry.entry_id)}
+        while current.entry.invalidated_by and str(current.entry.invalidated_by) in by_id                 and str(current.entry.invalidated_by) not in seen:
+            current = by_id[str(current.entry.invalidated_by)]
+            seen.add(str(current.entry.entry_id))
+        cid = str(current.entry.entry_id)
+        if cid in placed:
             continue
-        newer = by_id.get(str(r.entry.invalidated_by)) if r.entry.invalidated_by else None
-        if newer is not None:
-            if str(newer.entry.entry_id) not in placed:
-                placed.add(str(newer.entry.entry_id))
-                out.append(SearchResult(entry=newer.entry, score=max(r.score, newer.score), source=newer.source))
-            placed.add(rid)
-            continue
-        if r.entry.invalidated_by and not _replaced_later(backend, r.entry.invalidated_by, as_of):
-            r = _with_text(r, f"[outdated: replaced by id={r.entry.invalidated_by}] {r.entry.text}")
-        placed.add(rid)
-        out.append(r)
+        placed.add(cid)
+        if current is not r:  # the newest version takes the place of the first version found
+            current = SearchResult(entry=current.entry, score=max(r.score, current.score), source=current.source)
+        if current.entry.invalidated_by and not _replaced_later(backend, current.entry.invalidated_by, as_of):
+            current = _with_text(current, f"[outdated: replaced by id={current.entry.invalidated_by}] "
+                                          f"{current.entry.text}")
+        out.append(current)
     return out
 
 
