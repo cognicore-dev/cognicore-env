@@ -359,3 +359,28 @@ def test_memories_longer_than_the_model_window_are_ranked_by_keywords(tmp_path):
     # The long memory's vector saw only its start; its keyword match ranks it first, the
     # short memory still comes back on meaning.
     assert ranked == [long_id, short_id]
+
+
+class _CoverageProvider:
+    dimension = 3
+
+    def embed(self, text):
+        if text == "credentials API keys":
+            return [1.0, 0.0, 0.0]
+        if "secrets" in text:
+            return [0.15, 0.9887, 0.0]  # a weak meaning match (cosine 0.15)
+        return [0.0, 0.0, 1.0]
+
+    def embed_batch(self, texts):
+        return [self.embed(t) for t in texts]
+
+
+def test_one_shared_common_word_does_not_outrank_a_meaning_match(tmp_path):
+    from cognicore.memory import sqlite_backend as sb
+    from cognicore.memory.base import MemoryEntry as _Entry
+
+    backend = sb.SQLiteMemoryBackend(str(tmp_path / "c.db"), provider=_CoverageProvider())
+    answer = backend.store(_Entry(text="secrets are read from environment variables"))
+    backend.store(_Entry(text="The payments API timeout is 30s"))  # shares only "API"
+    assert sb._coverage(sb._query_terms("credentials API keys"), "The payments API timeout is 30s") == 1 / 3
+    assert backend.search("credentials API keys", top_k=1)[0].entry.entry_id == answer

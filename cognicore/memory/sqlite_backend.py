@@ -48,8 +48,8 @@ yours someone something anything thing things really
 """.split())
 
 
-MEANING_ONLY_KEEP = 0.6  # hybrid results below this share of the best score are dropped ...
-KEYWORD_KEEP = 0.5  # ... unless their keyword score is at least this share of the best keyword score
+MEANING_ONLY_KEEP = 0.4  # hybrid results below this share of the best score are dropped ...
+KEYWORD_KEEP = 0.5  # ... unless they match most of the query words this strongly (share of the best keyword score)
 
 
 def _meaning_only_keep() -> float:
@@ -69,6 +69,25 @@ _PIECES = re.compile(r"\w+|[^\w\s]")
 def _fits_window(text: str, window: int) -> bool:
     """Whether *text* fits the model window (words and punctuation, a close lower bound on word pieces)."""
     return len(_PIECES.findall(text or "")) <= window
+
+
+def _query_terms(query: str) -> list[str]:
+    """The words the hybrid keyword ranking matches on (STOP_WORDS and single letters dropped)."""
+    return [w.lower() for w in re.findall(r"\w+", query) if len(w) > 1 and w.lower() not in STOP_WORDS]
+
+
+def _coverage(terms: list[str], text: str) -> float:
+    """Share of the query words found in *text* (as a word prefix, as FTS5 matches them).
+
+    The hybrid blend weighs a short memory's keyword score by it: one shared common word
+    ("API" in "how should credentials and API keys be handled") should not lift a memory whose
+    meaning is unrelated above one that answers the question in other words.
+    """
+    if not terms:
+        return 1.0
+    words = set(re.findall(r"\w+", (text or "").lower()))
+    hits = sum(1 for t in terms if any(w.startswith(t) or (len(w) > 2 and t.startswith(w)) for w in words))
+    return hits / len(terms)
 
 
 AS_OF_POOL_FACTOR = 20  # search(question_timestamp=...) ranks this many times top_k before dropping later memories
@@ -625,12 +644,23 @@ class SQLiteMemoryBackend(MemoryBackend):
         # chat windows, blending in the truncated vectors lost 9 points of recall.
         window = int(getattr(self.provider, "max_tokens", None) or MEANING_WINDOW)
         texts = self._texts(conn, list(candidates), include_action=True) if keyword else {}
+        terms = _query_terms(query)
         scores = {}
+        strong_keyword = set()  # kept by the floor below whatever their blended score
         for entry_id in candidates:
             kw = keyword.get(entry_id, 0.0) / best_keyword
             if keyword and not _fits_window(texts.get(entry_id, ""), window):
                 score = kw
+                if kw >= KEYWORD_KEEP:
+                    strong_keyword.add(entry_id)
             else:
+                # Keyword credit counts in proportion to the query words matched (half of it
+                # always), and only a match on most of the query is "strong", so one shared
+                # common word neither outranks nor outlasts a memory that answers in other words.
+                coverage = _coverage(terms, texts.get(entry_id, "")) if kw else 0.0
+                if kw * coverage >= KEYWORD_KEEP:
+                    strong_keyword.add(entry_id)
+                kw *= 0.5 + 0.5 * coverage
                 score = VECTOR_WEIGHT * max(0.0, similarity.get(entry_id, 0.0)) + KEYWORD_WEIGHT * kw
             if score > 0.0:
                 scores[entry_id] = min(score, 1.0)
@@ -653,9 +683,8 @@ class SQLiteMemoryBackend(MemoryBackend):
         keep = _meaning_only_keep()
         if keep > 0:
             floor = keep * max(scores.values())
-            strong = KEYWORD_KEEP * best_keyword
             scores = {entry_id: score for entry_id, score in scores.items()
-                      if score >= floor or keyword.get(entry_id, 0.0) >= strong}
+                      if score >= floor or entry_id in strong_keyword}
 
         best = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
         rows = self._rows_by_id(conn, [entry_id for entry_id, _ in best])
