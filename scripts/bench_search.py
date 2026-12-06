@@ -53,9 +53,15 @@ def filler_texts(n: int, seed: int = 7):
             for i in range(n)]
 
 
-def make_provider(semantic: bool):
+def make_provider(semantic: bool, model: str = "sentence-transformers"):
     if not semantic:
         return None
+    if model == "fastembed":
+        from cognicore.memory.providers.fastembed import FastEmbedProvider
+        return FastEmbedProvider()
+    if model == "model2vec":
+        from cognicore.memory.providers.model2vec import Model2VecProvider
+        return Model2VecProvider()
     from cognicore.memory.providers.sentence_transformers import SentenceTransformerProvider
     return SentenceTransformerProvider()
 
@@ -114,14 +120,16 @@ def run(filler: int, provider, data, compact: bool = False) -> dict:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--semantic", action="store_true", help="use sentence-transformers embeddings")
+    ap.add_argument("--model", choices=["sentence-transformers", "fastembed", "model2vec"], default="sentence-transformers",
+                    help="embedding model for --semantic")
     ap.add_argument("--compact", action="store_true", help="use compact recall instead of plain search")
     ap.add_argument("--filler", type=int, nargs="+", default=[0, 6000], help="filler sizes to run")
     ap.add_argument("--out", help="write results as JSON to this file")
     args = ap.parse_args()
 
     data = json.loads(SET_PATH.read_text(encoding="utf-8"))
-    provider = make_provider(args.semantic)
-    report = {"mode": ("semantic" if args.semantic else "keyword") + (" + compact" if args.compact else ""), "runs": []}
+    provider = make_provider(args.semantic, args.model)
+    report = {"mode": (f"semantic ({args.model})" if args.semantic else "keyword") + (" + compact" if args.compact else ""), "runs": []}
     for n in args.filler:
         r = run(n, provider, data, args.compact)
         report["runs"].append(r)

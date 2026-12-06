@@ -198,6 +198,13 @@ def cmd_docs(args):
     return docs_main(args.rest)
 
 
+def cmd_models(args):
+    """Embedding model for search: status, download."""
+    from cognicore.memory.providers import main as models_main
+
+    return models_main(args.rest)
+
+
 def cmd_project(args):
     """Curated project context: goal, status, decisions, rules, facts."""
     from cognicore.project_context import main as project_main
@@ -528,8 +535,13 @@ def main():
                                add_help=False)
     usage_cmd.add_argument("rest", nargs=argparse.REMAINDER)
 
+    models_cmd = sub.add_parser("models", help="Embedding model for search: status, download", add_help=False)
+    models_cmd.add_argument("rest", nargs=argparse.REMAINDER)
+
     if sys.argv[1:2] == ["usage"]:  # its own options (--days, --json) are not cognicore's
         sys.exit(cmd_usage(argparse.Namespace(rest=sys.argv[2:])))
+    if sys.argv[1:2] == ["models"]:  # its own arguments are not cognicore's
+        sys.exit(cmd_models(argparse.Namespace(rest=sys.argv[2:])))
     if sys.argv[1:2] == ["docs"]:  # its own options (--replace, --help) are not cognicore's
         sys.exit(cmd_docs(argparse.Namespace(rest=sys.argv[2:])))
     if sys.argv[1:2] == ["project"]:  # its own options (--why, --rejected) are not cognicore's
@@ -543,7 +555,7 @@ def main():
             "passport": cmd_passport, "civilization": cmd_civilization,
             "studio": cmd_studio, "setup": cmd_setup, "install": cmd_install,
             "login": cmd_login, "logout": cmd_logout, "sync": cmd_sync,
-            "lesson": cmd_lesson, "docs": cmd_docs, "usage": cmd_usage, "project": cmd_project, "history": run_history}
+            "lesson": cmd_lesson, "docs": cmd_docs, "usage": cmd_usage, "models": cmd_models, "project": cmd_project, "history": run_history}
     if args.command in cmds:
         result = cmds[args.command](args)
         if isinstance(result, int) and result:

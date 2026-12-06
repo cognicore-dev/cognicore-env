@@ -4,6 +4,8 @@ import os
 import re
 import hashlib
 import sqlite3
+import sys
+import threading
 from pathlib import Path
 from fastapi import FastAPI, Request, HTTPException, Depends
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -225,16 +227,39 @@ def _get_shared_provider():
     global _shared_provider, _provider_checked
     if not _provider_checked:
         _provider_checked = True
-        if os.environ.get("COGNICORE_USE_SEMANTIC", "1") != "0":
-            try:
-                from cognicore.memory.providers.sentence_transformers import SentenceTransformerProvider
-                _shared_provider = SentenceTransformerProvider()
-                print("[SEMANTIC] Enabled SentenceTransformerProvider in remote server")
-            except ImportError:
-                print("[SEMANTIC] sentence-transformers not installed, using BM25 FTS5 only")
-            except Exception as e:
-                print(f"[SEMANTIC] Failed to initialize SentenceTransformerProvider: {e}")
+        from cognicore.memory import providers
+
+        _shared_provider = providers.default_provider()  # COGNICORE_EMBEDDINGS; None = keyword search
+        if _shared_provider is not None:
+            print(f"[SEMANTIC] Enabled {type(_shared_provider).__name__}", file=sys.stderr)
+        else:
+            print("[SEMANTIC] No embedding provider, using BM25 FTS5 only", file=sys.stderr)
+            _download_model_in_background(providers)
     return _shared_provider
+
+
+def _download_model_in_background(providers) -> None:
+    """An installed light provider whose model is missing: fetch it once, off the request path.
+
+    Searches use keywords meanwhile; backends opened after the download get embeddings,
+    and older memories are embedded a batch per search. COGNICORE_EMBEDDINGS_DOWNLOAD=0
+    turns this off (then run `cognicore models download`).
+    """
+    if os.environ.get("COGNICORE_EMBEDDINGS_DOWNLOAD", "1").strip() == "0" or "pytest" in sys.modules:
+        return
+    name = providers.missing_model()
+    if name is None:
+        return
+
+    def fetch():
+        global _shared_provider
+        try:
+            _shared_provider = providers.download(name)
+            print(f"[SEMANTIC] Downloaded the {name} model; embeddings are on", file=sys.stderr)
+        except Exception as exc:  # offline or blocked: keyword search keeps working
+            print(f"[SEMANTIC] Could not download the {name} model: {exc}", file=sys.stderr)
+
+    threading.Thread(target=fetch, name="cognicore-model-download", daemon=True).start()
 
 def get_backend(ctx: Optional[Context] = None):
     """Dynamically resolve the backend for the current request context or local stdio."""

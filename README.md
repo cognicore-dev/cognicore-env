@@ -61,6 +61,12 @@ Pick how much context comes back with the `mode` argument, or set a default with
 
 `COGNICORE_COMPACT_RECALL=0` returns plain search results.
 
+### Search by meaning, without PyTorch
+
+Search fuses keyword ranking (SQLite FTS5) with embeddings, so "how do we retry failed payments?" finds "billing retries failed charges three times". The `[mcp]` install includes [fastembed](https://github.com/qdrant/fastembed), which runs the MiniLM model on ONNX Runtime: about 140 MB instead of a PyTorch install, with the same results. The local MCP server downloads the model once in the background on first start and uses keyword search until it is ready; run `cognicore models download` to fetch it now and `cognicore models status` to check. On the search benchmark (`scripts/bench_search.py`, 1,000 memories), paraphrased questions found the right memory in the top 5 for 93% of queries, against 43% with keywords alone, with searches around 20 ms.
+
+`COGNICORE_EMBEDDINGS` chooses `auto` (default), `fastembed`, `model2vec` (a 30 MB static model), `sentence-transformers` or `off`.
+
 ### File cards: agents stop re-reading files
 
 When Claude Code or Codex reads a project file, the save hook records what the file is for and its outline. The next startup brief lists those files in its leftover budget, so the agent can skip re-reading a file it already learned. A card marks itself as changed when the file is edited. Cards stay in the local database; `COGNICORE_FILE_CARDS=0` turns them off. The `cognicore_file_card` and `cognicore_note_file` tools are in the opt-in `files` group of the local server (`COGNICORE_TOOLSETS`).
