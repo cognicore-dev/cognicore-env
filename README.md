@@ -63,9 +63,9 @@ Pick how much context comes back with the `mode` argument, or set a default with
 
 ### Search by meaning, without PyTorch
 
-Search fuses keyword ranking (SQLite FTS5) with embeddings, so "how do we retry failed payments?" finds "billing retries failed charges three times". The `[mcp]` install includes [fastembed](https://github.com/qdrant/fastembed), which runs the MiniLM model on ONNX Runtime: about 140 MB instead of a PyTorch install, with the same results. The local MCP server downloads the model once in the background on first start and uses keyword search until it is ready; run `cognicore models download` to fetch it now and `cognicore models status` to check. On the search benchmark (`scripts/bench_search.py`, 1,000 memories), paraphrased questions found the right memory in the top 5 for 93% of queries, against 43% with keywords alone, with searches around 20 ms.
+Search fuses keyword ranking (SQLite FTS5) with embeddings, so "how do we retry failed payments?" finds "billing retries failed charges three times". The `[mcp]` install runs an 8-bit MiniLM model directly on ONNX Runtime: about 57 MB of packages plus a 23 MB model, instead of a PyTorch install. The local MCP server downloads the model once in the background on first start and uses keyword search until it is ready; run `cognicore models download` to fetch it now and `cognicore models status` to check. Saving never waits for the model: the servers embed new memories on a background thread, and a memory not yet embedded is still found by keyword. Vectors are stored as 8-bit values, about 0.4 KB per memory. On the search benchmark (`scripts/bench_search.py`, 1,000 memories), paraphrased questions found the right memory in the top 5 for 86% of queries, against 43% with keywords alone, with searches around 25 ms.
 
-`COGNICORE_EMBEDDINGS` chooses `auto` (default), `fastembed`, `model2vec` (a 30 MB static model), `sentence-transformers` or `off`.
+`COGNICORE_EMBEDDINGS` chooses `auto` (default), `onnx`, `model2vec` (a 30 MB static model), `sentence-transformers` or `off`.
 
 ### Facts that change, and what was true when
 
