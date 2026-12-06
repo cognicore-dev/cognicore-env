@@ -6,9 +6,9 @@ import os
 
 logger = logging.getLogger(__name__)
 
-CHOICES = ("auto", "sentence-transformers", "fastembed", "model2vec", "off")
+CHOICES = ("auto", "sentence-transformers", "onnx", "model2vec", "off")
 # auto: sentence-transformers only if someone installed it on purpose, then the light ones.
-AUTO_ORDER = ("sentence-transformers", "fastembed", "model2vec")
+AUTO_ORDER = ("sentence-transformers", "onnx", "model2vec")
 
 
 class ModelMissing(Exception):
@@ -54,10 +54,10 @@ def load(name: str, download: bool = False):
         from cognicore.memory.providers.sentence_transformers import SentenceTransformerProvider
 
         return SentenceTransformerProvider()
-    if name == "fastembed":
-        from cognicore.memory.providers.fastembed import FastEmbedProvider
+    if name == "onnx":
+        from cognicore.memory.providers.onnx import OnnxMiniLMProvider
 
-        return FastEmbedProvider(download=download)
+        return OnnxMiniLMProvider(download=download)
     if name == "model2vec":
         from cognicore.memory.providers.model2vec import Model2VecProvider
 
@@ -69,7 +69,7 @@ def default_provider():
     """The embedding provider search should use, or None for keyword search only.
 
     ``COGNICORE_EMBEDDINGS`` picks it: ``auto`` (default), ``sentence-transformers``,
-    ``fastembed``, ``model2vec`` or ``off``; ``COGNICORE_USE_SEMANTIC=0`` also means off.
+    ``onnx`` (MiniLM, int8), ``model2vec`` or ``off``; ``COGNICORE_USE_SEMANTIC=0`` also means off.
     Nothing is downloaded here: a provider whose model is missing, not installed or
     broken is skipped, and search falls back to keywords instead of failing.
     """
@@ -106,12 +106,12 @@ def download(name: str | None = None):
     return load(name, download=True)
 
 
-USAGE = """usage: cognicore models [status | download [fastembed | model2vec]]
+USAGE = """usage: cognicore models [status | download [onnx | model2vec]]
 
   status     which embedding provider search uses, and whether its model is downloaded
   download   fetch the model now (otherwise the MCP server fetches it in the background)
 
-COGNICORE_EMBEDDINGS = auto | sentence-transformers | fastembed | model2vec | off"""
+COGNICORE_EMBEDDINGS = auto | sentence-transformers | onnx | model2vec | off"""
 
 
 def main(argv=None) -> int:
@@ -123,7 +123,7 @@ def main(argv=None) -> int:
         return 0 if action in ("-h", "--help", "help") else 2
     if action == "download":
         name = argv[1] if len(argv) > 1 else None
-        if name not in (None, "fastembed", "model2vec"):
+        if name not in (None, "onnx", "model2vec"):
             print(USAGE)
             return 2
         try:

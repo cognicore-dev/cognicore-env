@@ -30,7 +30,7 @@ class Model2VecProvider(EmbeddingProvider):
             )
         self.model_name = model_name or os.environ.get("COGNICORE_EMBEDDING_MODEL", "") or DEFAULT_MODEL
         from cognicore.memory.providers import ModelMissing, public_downloads
-        from cognicore.memory.providers.fastembed import models_dir
+        from cognicore.memory.providers.onnx import models_dir
 
         folder = models_dir() / "model2vec" / self.model_name.replace("/", "--")
         if not (folder / "model.safetensors").is_file():

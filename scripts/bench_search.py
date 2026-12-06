@@ -56,9 +56,9 @@ def filler_texts(n: int, seed: int = 7):
 def make_provider(semantic: bool, model: str = "sentence-transformers"):
     if not semantic:
         return None
-    if model == "fastembed":
-        from cognicore.memory.providers.fastembed import FastEmbedProvider
-        return FastEmbedProvider()
+    if model == "onnx":
+        from cognicore.memory.providers.onnx import OnnxMiniLMProvider
+        return OnnxMiniLMProvider()
     if model == "model2vec":
         from cognicore.memory.providers.model2vec import Model2VecProvider
         return Model2VecProvider()
@@ -120,7 +120,7 @@ def run(filler: int, provider, data, compact: bool = False) -> dict:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--semantic", action="store_true", help="use sentence-transformers embeddings")
-    ap.add_argument("--model", choices=["sentence-transformers", "fastembed", "model2vec"], default="sentence-transformers",
+    ap.add_argument("--model", choices=["sentence-transformers", "onnx", "model2vec"], default="sentence-transformers",
                     help="embedding model for --semantic")
     ap.add_argument("--compact", action="store_true", help="use compact recall instead of plain search")
     ap.add_argument("--filler", type=int, nargs="+", default=[0, 6000], help="filler sizes to run")
