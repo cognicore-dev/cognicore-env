@@ -319,12 +319,13 @@ def lean_results(backend, query: str, pool: Sequence[SearchResult], top_k: int,
 
 # --- entry point ----------------------------------------------------------------------------
 
-def prefer_current(pool: Sequence[SearchResult]) -> List[SearchResult]:
+def prefer_current(pool: Sequence[SearchResult], as_of: Optional[float] = None, backend=None) -> List[SearchResult]:
     """Show the current version of an updated fact (cognicore.memory.consolidate).
 
     A fact replaced by one that is also in the pool gives its place to the replacement
     (which is then not repeated further down). A replaced fact whose replacement did not
-    match the query stays, labelled outdated, so nothing the search found is lost.
+    match the query stays, labelled outdated, so nothing the search found is lost. With
+    *as_of*, a fact replaced only after that moment was current then and is not labelled.
     """
     by_id = {str(r.entry.entry_id): r for r in pool}
     out: List[SearchResult] = []
@@ -340,11 +341,39 @@ def prefer_current(pool: Sequence[SearchResult]) -> List[SearchResult]:
                 out.append(SearchResult(entry=newer.entry, score=max(r.score, newer.score), source=newer.source))
             placed.add(rid)
             continue
-        if r.entry.invalidated_by:
+        if r.entry.invalidated_by and not _replaced_later(backend, r.entry.invalidated_by, as_of):
             r = _with_text(r, f"[outdated: replaced by id={r.entry.invalidated_by}] {r.entry.text}")
         placed.add(rid)
         out.append(r)
     return out
+
+
+def _replaced_later(backend, replacement_id, as_of: Optional[float]) -> bool:
+    if as_of is None or backend is None:
+        return False
+    try:
+        replacement = backend.get_by_id(str(replacement_id))
+    except Exception:  # noqa: BLE001 - unknown: label it, the safe reading
+        return False
+    return bool(replacement and replacement.timestamp and replacement.timestamp > as_of)
+
+
+def _search_as_of(backend, query: str, top_k: int, filters: dict):
+    """backend.search, honouring an explicit "as of <date>" in the query (cognicore.memory.as_of).
+
+    Returns (results, as_of). If nothing was saved by that date, the plain search is used, so
+    a phrase the parser misread can never turn a recall into an empty one.
+    """
+    if filters.get("question_timestamp") is not None:
+        return backend.search(query, top_k=top_k, **filters), filters["question_timestamp"]
+    from cognicore.memory.as_of import parse
+
+    as_of, rest = parse(query)
+    if as_of is not None:
+        found = backend.search(rest, top_k=top_k, question_timestamp=as_of, **filters)
+        if found:
+            return found, as_of
+    return backend.search(query, top_k=top_k, **filters), None
 
 
 def compact_search(backend, query: str, top_k: int = 5, spend: float = None, mode: Optional[str] = None,
@@ -363,9 +392,11 @@ def compact_search(backend, query: str, top_k: int = 5, spend: float = None, mod
     spend = extra_spend() if spend is None else spend
     if mode == "rich":
         keep = top_k * RICH_FACTOR
-        pool = prefer_current(backend.search(query, top_k=keep * 2, **filters))
+        found, as_of = _search_as_of(backend, query, keep * 2, filters)
+        pool = prefer_current(found, as_of, backend)
         return compact_results(pool[:keep], pool[keep:], spend)
-    pool = prefer_current(backend.search(query, top_k=top_k * POOL_FACTOR, **filters))
+    found, as_of = _search_as_of(backend, query, top_k * POOL_FACTOR, filters)
+    pool = prefer_current(found, as_of, backend)
     if mode == "lean":
         return lean_results(backend, query, pool, top_k, lean_share())
     return compact_results(pool[:top_k], pool[top_k:], spend)

@@ -45,6 +45,10 @@ yours someone something anything thing things really
 """.split())
 
 
+AS_OF_POOL_FACTOR = 20  # search(question_timestamp=...) ranks this many times top_k before dropping later memories
+AS_OF_MIN_POOL = 200
+
+
 def _vec_to_blob(vec) -> bytes:
     """Unit-length float32 bytes, the stored form of an embedding."""
     if _np is not None:
@@ -381,7 +385,13 @@ class SQLiteMemoryBackend(MemoryBackend):
                scope_id: Optional[str] = None,
                question_timestamp: Optional[float] = None,
                metadata_filters: Optional[Dict[str, str]] = None) -> List[SearchResult]:
-        
+        if question_timestamp is not None:
+            # "As of" a moment: rank a wider pool, drop memories saved after it, then cut, so
+            # the result is the top_k of what was known then (rank-then-cut, as below).
+            pool = self.search(query, top_k=max(top_k * AS_OF_POOL_FACTOR, AS_OF_MIN_POOL), category=category,
+                               scope=scope, scope_id=scope_id, metadata_filters=metadata_filters)
+            return [r for r in pool if not r.entry.timestamp or r.entry.timestamp <= question_timestamp][:top_k]
+
         # If we have an embedding provider, we use it for semantic search + BM25 score
         query_vec = None
         if self.provider and query.strip():

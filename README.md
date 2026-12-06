@@ -67,6 +67,12 @@ Search fuses keyword ranking (SQLite FTS5) with embeddings, so "how do we retry 
 
 `COGNICORE_EMBEDDINGS` chooses `auto` (default), `fastembed`, `model2vec` (a 30 MB static model), `sentence-transformers` or `off`.
 
+### Facts that change, and what was true when
+
+Saving a fact that is already stored adds nothing. Saving the same sentence with a new value ("Staging deploys on Mondays" after "... on Fridays") stores it as an update: recall shows the new value, and the old one is kept and labelled outdated if it is the only match. Names and identifiers are never treated as values, so "the staging key" and "the prod key" stay two facts. `COGNICORE_CONSOLIDATE=0` turns this off.
+
+Ask "as of" a date and recall answers from what was saved, and still true, by then: "which database did we use as of March 2026?", "the deploy day back in June", "the plan as of last week". Only `as of`, `as at` and `back in` count, so a date that is the subject of a question ("what caused the outage on 1 March?") still finds notes written later.
+
 ### File cards: agents stop re-reading files
 
 When Claude Code or Codex reads a project file, the save hook records what the file is for and its outline. The next startup brief lists those files in its leftover budget, so the agent can skip re-reading a file it already learned. A card marks itself as changed when the file is edited. Cards stay in the local database; `COGNICORE_FILE_CARDS=0` turns them off. The `cognicore_file_card` and `cognicore_note_file` tools are in the opt-in `files` group of the local server (`COGNICORE_TOOLSETS`).
