@@ -37,7 +37,7 @@ vision = ["httpx>=0.27"]  # Claude over HTTPS, no SDK; Pillow (optional) lets BM
 llm = ["openai>=1.0", "google-genai>=0.1", "anthropic>=0.30"]
 embeddings = ["sentence-transformers>=2.0", "openai>=1.0"]
 server = ["fastapi>=0.110", "uvicorn>=0.27", "pydantic>=2.0", "PyJWT[crypto]>=2.8.0"]
-# Embeddings for hybrid search without PyTorch: MiniLM (int8) on ONNX Runtime, or the
+# Embeddings for hybrid search without PyTorch: MiniLM (fp16) on ONNX Runtime, or the
 # model2vec static model where ONNX Runtime has no wheel (Python 3.14 on macOS).
 semantic = [
     "onnxruntime>=1.17; python_version < '3.14' or sys_platform != 'darwin'",

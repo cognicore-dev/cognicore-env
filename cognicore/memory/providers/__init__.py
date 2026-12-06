@@ -69,7 +69,7 @@ def default_provider():
     """The embedding provider search should use, or None for keyword search only.
 
     ``COGNICORE_EMBEDDINGS`` picks it: ``auto`` (default), ``sentence-transformers``,
-    ``onnx`` (MiniLM, int8), ``model2vec`` or ``off``; ``COGNICORE_USE_SEMANTIC=0`` also means off.
+    ``onnx`` (MiniLM, fp16), ``model2vec`` or ``off``; ``COGNICORE_USE_SEMANTIC=0`` also means off.
     Nothing is downloaded here: a provider whose model is missing, not installed or
     broken is skipped, and search falls back to keywords instead of failing.
     """

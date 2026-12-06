@@ -1,8 +1,9 @@
 """MiniLM embeddings on ONNX Runtime, without PyTorch: the default for hybrid search.
 
 Runs ``sentence-transformers/all-MiniLM-L6-v2`` (Apache-2.0), the same model as the
-sentence-transformers provider, as the int8-quantized ONNX export published at
-``Xenova/all-MiniLM-L6-v2``: a 23 MB file instead of a PyTorch install. Needs only
+sentence-transformers provider, as the float16 ONNX export published at
+``Xenova/all-MiniLM-L6-v2``: a 43 MB file instead of a PyTorch install. (The 22 MB int8
+export found fewer paraphrased questions on benchmarks/search: 0.786 against 0.929.) Needs only
 ``onnxruntime`` and ``tokenizers`` (numpy is already a dependency).
 
 The two files are fetched from a pinned revision and checked against SHA-256 hashes,
@@ -24,11 +25,11 @@ from cognicore.memory.base import EmbeddingProvider
 
 logger = logging.getLogger(__name__)
 
-MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2 (int8 ONNX)"
+MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2 (fp16 ONNX)"
 REPO = "Xenova/all-MiniLM-L6-v2"
 REVISION = "751bff37182d3f1213fa05d7196b954e230abad9"
 FILES = {  # file in the repository -> SHA-256
-    "onnx/model_quantized.onnx": "afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1",
+    "onnx/model_fp16.onnx": "2cdb5e58291813b6d6e248ed69010100246821a367fa17b1b81ae9483744533d",
     "tokenizer.json": "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
 }
 MAX_TOKENS = 256  # what MiniLM was trained on; longer text is truncated
@@ -41,7 +42,7 @@ def models_dir() -> Path:
 
 
 def model_dir() -> Path:
-    return models_dir() / "minilm-l6-int8"
+    return models_dir() / "minilm-l6-fp16"
 
 
 def _present(folder: Path) -> bool:
@@ -106,7 +107,7 @@ class OnnxMiniLMProvider(EmbeddingProvider):
         self.tokenizer.enable_padding()
         options = ort.SessionOptions()
         options.log_severity_level = 3
-        self.session = ort.InferenceSession(str(folder / "model_quantized.onnx"), options,
+        self.session = ort.InferenceSession(str(folder / "model_fp16.onnx"), options,
                                             providers=["CPUExecutionProvider"])
         self._inputs = {i.name for i in self.session.get_inputs()}
         self._dimension = len(self.embed("test"))
@@ -120,7 +121,7 @@ class OnnxMiniLMProvider(EmbeddingProvider):
         feed = {"input_ids": ids, "attention_mask": mask}
         if "token_type_ids" in self._inputs:
             feed["token_type_ids"] = np.zeros_like(ids)
-        hidden = self.session.run(None, feed)[0]
+        hidden = self.session.run(None, feed)[0].astype(np.float32)
         pooled = (hidden * mask[..., None]).sum(axis=1) / np.maximum(mask.sum(axis=1, keepdims=True), 1)
         norms = np.linalg.norm(pooled, axis=1, keepdims=True)
         return pooled / np.where(norms > 0, norms, 1.0)
