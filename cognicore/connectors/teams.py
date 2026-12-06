@@ -86,7 +86,7 @@ class Teams:
     def backend(self, team_id: str):
         from cognicore.memory import SQLiteMemoryBackend
 
-        return SQLiteMemoryBackend(str(self._db_path(team_id)), provider=self.provider)
+        return SQLiteMemoryBackend(str(self._db_path(team_id)), provider=self.provider, embed_in_background=True)
 
     def _audit(self, conn, team_id: str, actor: str, action: str, detail: str = "") -> None:
         conn.execute("INSERT INTO audit (team_id, ts, actor, action, detail) VALUES (?, ?, ?, ?, ?)",

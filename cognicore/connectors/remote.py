@@ -266,12 +266,12 @@ def get_backend(ctx: Optional[Context] = None):
     db_env = os.environ.get("COGNICORE_DB_PATH")
     if db_env:
         from cognicore.memory import SQLiteMemoryBackend
-        return SQLiteMemoryBackend(db_env, provider=_get_shared_provider())
+        return SQLiteMemoryBackend(db_env, provider=_get_shared_provider(), embed_in_background=True)
 
     if ctx is None or not getattr(ctx, "request_context", None):
         db_path = get_db_path_for_user("local_claude_code")
         from cognicore.memory import SQLiteMemoryBackend
-        return SQLiteMemoryBackend(db_path, provider=_get_shared_provider())
+        return SQLiteMemoryBackend(db_path, provider=_get_shared_provider(), embed_in_background=True)
 
     try:
         user_id = get_user_id(ctx.request_context)
@@ -280,7 +280,7 @@ def get_backend(ctx: Optional[Context] = None):
         db_path = get_db_path_for_user("local_claude_code")
 
     from cognicore.memory import SQLiteMemoryBackend
-    return SQLiteMemoryBackend(db_path, provider=_get_shared_provider())
+    return SQLiteMemoryBackend(db_path, provider=_get_shared_provider(), embed_in_background=True)
 
 from cognicore.memory import MemoryEntry, MemoryScope
 from cognicore.memory.decompose import decompose
@@ -1931,7 +1931,7 @@ async def sync_history_put(request: Request):
 def _sync_backend(request: Request):
     from cognicore.memory import SQLiteMemoryBackend
 
-    return SQLiteMemoryBackend(get_db_path_for_user(get_user_id(request)), provider=_get_shared_provider())
+    return SQLiteMemoryBackend(get_db_path_for_user(get_user_id(request)), provider=_get_shared_provider(), embed_in_background=True)
 
 
 @app.put("/sync/sessions")
@@ -2068,7 +2068,7 @@ async def document_upload(request: Request, name: str = ""):
         raise HTTPException(status_code=401, detail="This upload link was already used. Ask for a new one.")
     from cognicore.memory import SQLiteMemoryBackend
 
-    backend = SQLiteMemoryBackend(get_db_path_for_user(claims["sub"]), provider=_get_shared_provider())
+    backend = SQLiteMemoryBackend(get_db_path_for_user(claims["sub"]), provider=_get_shared_provider(), embed_in_background=True)
     try:
         body = await asyncio.to_thread(_add_or_queue, backend, bytes(data), name or "document")
     except DocumentError as e:

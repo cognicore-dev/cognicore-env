@@ -280,6 +280,36 @@ def test_weak_meaning_only_matches_do_not_pad_the_results(tmp_path, monkeypatch)
     assert len(backend.search("how often do we retry payments", top_k=5)) == 5
 
 
+class _CountingProvider:
+    dimension = 3
+
+    def __init__(self):
+        self.calls = 0
+
+    def embed(self, text):
+        self.calls += 1
+        return [1.0, 0.5, 0.0] if "retr" in text.lower() else [0.0, 0.5, 1.0]
+
+    def embed_batch(self, texts):
+        return [self.embed(t) for t in texts]
+
+
+def test_background_embedding_saves_without_waiting_and_fills_in_after(tmp_path):
+    from cognicore.memory import sqlite_backend as sb
+    from cognicore.memory.base import MemoryEntry as _Entry
+
+    provider = _CountingProvider()
+    backend = sb.SQLiteMemoryBackend(str(tmp_path / "bg.db"), provider=provider, embed_in_background=True)
+    entry_id = backend.store(_Entry(text="Billing retries failed charges", category="general"))
+    ids = backend.store_many([_Entry(text=f"Office note {i}", category="general") for i in range(3)])
+    sb.wait_for_embeddings()
+    with backend._get_conn() as conn:
+        blobs = [r[0] for r in conn.execute("SELECT embedding_vec FROM memory_entries ORDER BY entry_id")]
+    assert len(blobs) == 4 and all(sb._blob_fits(b, 3) for b in blobs)
+    assert backend.search("how do we retry payments", top_k=1)[0].entry.entry_id == entry_id
+    assert ids
+
+
 def test_vectors_are_stored_as_int8_and_old_float32_rows_still_score(tmp_path):
     import numpy as np
 
@@ -292,3 +322,11 @@ def test_vectors_are_stored_as_int8_and_old_float32_rows_still_score(tmp_path):
     new, old = sb._dot_all([blob, legacy], query)
     assert abs(new - 1.0) < 0.01 and abs(old - 1.0) < 1e-6
 
+
+def test_background_embedding_never_recreates_a_deleted_database(tmp_path):
+    from cognicore.memory import sqlite_backend as sb
+    backend = sb.SQLiteMemoryBackend(str(tmp_path / "gone.db"), provider=_CountingProvider())
+    backend.db_path = tmp_path / "deleted.db"  # as if the account was deleted after the save
+    sb._embed_later(backend, [1])
+    sb.wait_for_embeddings()
+    assert not backend.db_path.exists()

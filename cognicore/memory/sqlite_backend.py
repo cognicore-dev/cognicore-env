@@ -3,8 +3,10 @@ import json
 import logging
 import math
 import os
+import queue
 import re
 import sqlite3
+import threading
 import time
 from array import array
 from collections import Counter, defaultdict
@@ -122,16 +124,54 @@ def _dot_all(blobs: List[bytes], query_vec: List[float]) -> List[float]:
     return result
 
 
+# Background embedding: servers save first and embed right after, off the request path.
+_embed_queue: "queue.Queue" = queue.Queue()
+_embed_thread: Optional[threading.Thread] = None
+_embed_lock = threading.Lock()
+
+
+def _embed_worker() -> None:
+    while True:
+        backend, ids = _embed_queue.get()
+        try:
+            if not backend.db_path.exists():  # deleted meanwhile: never recreate it
+                continue
+            with backend._get_conn() as conn:
+                backend._embed_rows(conn, ids)
+        except Exception as e:  # noqa: BLE001 - the next search embeds whatever is missing
+            logger.warning(f"Background embedding failed: {e}")
+        finally:
+            _embed_queue.task_done()
+
+
+def _embed_later(backend, ids: List[int]) -> None:
+    global _embed_thread
+    with _embed_lock:
+        if _embed_thread is None or not _embed_thread.is_alive():
+            _embed_thread = threading.Thread(target=_embed_worker, name="cognicore-embed", daemon=True)
+            _embed_thread.start()
+    _embed_queue.put((backend, ids))
+
+
+def wait_for_embeddings() -> None:
+    """Block until every queued background embedding is written (tests, shutdown)."""
+    _embed_queue.join()
+
+
 class SQLiteMemoryBackend(MemoryBackend):
     """
     SQLite-backed memory store with FTS5 for text search and optional
     in-python cosine similarity for embeddings.
     """
 
-    def __init__(self, db_path: str, provider: Optional[EmbeddingProvider] = None, *, publish_events: bool = True):
+    def __init__(self, db_path: str, provider: Optional[EmbeddingProvider] = None, *, publish_events: bool = True,
+                 embed_in_background: bool = False):
         self.db_path = Path(db_path).expanduser()
         self.provider = provider
         self.publish_events = publish_events
+        # Save without waiting for the embedding model; a worker thread embeds right after, and a
+        # search before it finishes still finds the memory by keyword (and embeds missing rows).
+        self.embed_in_background = embed_in_background
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
@@ -346,11 +386,13 @@ class SQLiteMemoryBackend(MemoryBackend):
 
     def store(self, entry: MemoryEntry) -> str:
         embedding = None
-        if self.provider:
+        if self.provider and not self.embed_in_background:
             embedding = _vec_to_blob(self.provider.embed(entry.text or entry.action))
 
         with self._get_conn() as conn:
             entry_id = self._insert(conn, entry, embedding)
+        if self.provider and self.embed_in_background:
+            _embed_later(self, [int(entry_id)])
         if self.publish_events:
             event_bus.publish("on_store", entry=entry, entry_id=entry_id)
         return entry_id
@@ -364,12 +406,14 @@ class SQLiteMemoryBackend(MemoryBackend):
         if not entries:
             return []
         embeddings: List[Optional[bytes]] = [None] * len(entries)
-        if self.provider:
+        if self.provider and not self.embed_in_background:
             vecs = self.provider.embed_batch([e.text or e.action for e in entries])
             embeddings = [_vec_to_blob(v) for v in vecs]
 
         with self._get_conn() as conn:
             ids = [self._insert(conn, e, emb) for e, emb in zip(entries, embeddings)]
+        if self.provider and self.embed_in_background:
+            _embed_later(self, [int(i) for i in ids])
         if self.publish_events:
             for entry, entry_id in zip(entries, ids):
                 event_bus.publish("on_store", entry=entry, entry_id=entry_id)
