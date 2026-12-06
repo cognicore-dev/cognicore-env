@@ -61,28 +61,65 @@ AS_OF_POOL_FACTOR = 20  # search(question_timestamp=...) ranks this many times t
 AS_OF_MIN_POOL = 200
 
 
+# Stored embeddings: a float32 scale followed by one int8 per dimension (dim + 4 bytes, a quarter
+# of float32). Vectors are unit length; each is scaled so its largest component is 127, which keeps
+# cosine scores within about 0.002 of float32. Older rows hold plain float32 (dim * 4 bytes) and are
+# still read.
+_INT8_HEADER = 4
+
+
 def _vec_to_blob(vec) -> bytes:
-    """Unit-length float32 bytes, the stored form of an embedding."""
+    """The stored form of an embedding: unit length, int8 with a per-vector scale."""
     if _np is not None:
         arr = _np.asarray(vec, dtype=_np.float32)
         norm = float(_np.linalg.norm(arr))
-        return (arr / norm if norm > 0 else arr).astype(_np.float32).tobytes()
+        arr = arr / norm if norm > 0 else arr
+        peak = float(_np.max(_np.abs(arr))) if arr.size else 0.0
+        scale = 127.0 / peak if peak > 0 else 1.0
+        quantized = _np.clip(_np.rint(arr * scale), -127, 127).astype(_np.int8)
+        return _np.float32(scale).tobytes() + quantized.tobytes()
     vals = [float(x) for x in vec]
     norm = sum(x * x for x in vals) ** 0.5
-    return array("f", [x / norm for x in vals] if norm > 0 else vals).tobytes()
+    vals = [x / norm for x in vals] if norm > 0 else vals
+    peak = max((abs(x) for x in vals), default=0.0)
+    scale = 127.0 / peak if peak > 0 else 1.0
+    return (array("f", [scale]).tobytes()
+            + array("b", [max(-127, min(127, round(x * scale))) for x in vals]).tobytes())
+
+
+def _blob_fits(blob: Optional[bytes], dim: int) -> bool:
+    """Whether a stored vector has *dim* dimensions (int8 or legacy float32)."""
+    return blob is not None and len(blob) in (dim + _INT8_HEADER, dim * 4)
 
 
 def _dot_all(blobs: List[bytes], query_vec: List[float]) -> List[float]:
-    """Dot product of the (unit) query vector with each stored vector."""
+    """Dot product of the (unit) query vector with each stored vector (int8 or legacy float32)."""
+    dim = len(query_vec)
     if _np is not None:
-        matrix = _np.frombuffer(b"".join(blobs), dtype=_np.float32).reshape(len(blobs), -1)
-        return (matrix @ _np.asarray(query_vec, dtype=_np.float32)).tolist()
-    out = []
+        query = _np.asarray(query_vec, dtype=_np.float32)
+        out = _np.zeros(len(blobs), dtype=_np.float32)
+        small = [i for i, b in enumerate(blobs) if len(b) == dim + _INT8_HEADER]
+        large = [i for i, b in enumerate(blobs) if len(b) != dim + _INT8_HEADER]
+        if small:
+            raw = _np.frombuffer(b"".join(blobs[i] for i in small), dtype=_np.uint8).reshape(len(small), -1)
+            scales = raw[:, :_INT8_HEADER].copy().view(_np.float32).reshape(-1)
+            values = raw[:, _INT8_HEADER:].view(_np.int8).astype(_np.float32)
+            out[small] = (values @ query) / scales
+        if large:
+            matrix = _np.frombuffer(b"".join(blobs[i] for i in large), dtype=_np.float32).reshape(len(large), -1)
+            out[large] = matrix @ query
+        return out.tolist()
+    result = []
     for blob in blobs:
-        vals = array("f")
-        vals.frombytes(blob)
-        out.append(sum(a * b for a, b in zip(vals, query_vec)))
-    return out
+        if len(blob) == dim + _INT8_HEADER:
+            scale = array("f", blob[:_INT8_HEADER])[0]
+            vals = array("b", blob[_INT8_HEADER:])
+            result.append(sum(a * b for a, b in zip(vals, query_vec)) / scale)
+        else:
+            vals = array("f")
+            vals.frombytes(blob)
+            result.append(sum(a * b for a, b in zip(vals, query_vec)))
+    return result
 
 
 class SQLiteMemoryBackend(MemoryBackend):
@@ -669,7 +706,7 @@ class SQLiteMemoryBackend(MemoryBackend):
                     converted.append((blob, row["entry_id"]))
                 except Exception:
                     blob = None
-            if blob is None or len(blob) != dim * 4:
+            if not _blob_fits(blob, dim):
                 missing.append(row["entry_id"])
                 continue
             ids.append(row["entry_id"])
@@ -726,7 +763,7 @@ class SQLiteMemoryBackend(MemoryBackend):
                     return done
                 last_id = rows[-1]["entry_id"]
                 stale = [r["entry_id"] for r in rows
-                         if r["embedding_vec"] is None or len(r["embedding_vec"]) != dim * 4]
+                         if not _blob_fits(r["embedding_vec"], dim)]
                 for start in range(0, len(stale), batch_size):
                     done += len(self._embed_rows(conn, stale[start:start + batch_size]))
 
