@@ -67,9 +67,9 @@ def test_store_many_matches_store_and_batches_embeddings(tmp_path):
     assert len(ids) == 5 and len(set(ids)) == 5
     assert provider.batches == [5] and provider.single == 0
     with b._get_conn() as conn:
-        rows = conn.execute("SELECT text, embedding_json FROM memory_entries ORDER BY entry_id").fetchall()
+        rows = conn.execute("SELECT text, embedding_vec FROM memory_entries ORDER BY entry_id").fetchall()
     assert [r["text"] for r in rows] == [f"fact number {i}" for i in range(5)]
-    assert all(r["embedding_json"] for r in rows)
+    assert all(r["embedding_vec"] for r in rows)
     assert b.store_many([]) == []
 
 

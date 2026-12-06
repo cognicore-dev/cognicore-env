@@ -1,9 +1,11 @@
+import heapq
 import json
 import logging
 import math
 import re
 import sqlite3
 import time
+from array import array
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -12,6 +14,60 @@ from cognicore.memory.base import MemoryBackend, MemoryEntry, MemoryState, Searc
 from cognicore.memory.events import event_bus
 
 logger = logging.getLogger(__name__)
+
+try:  # numpy comes with every embedding provider we ship; the fallback keeps it optional
+    import numpy as _np
+except ImportError:  # pragma: no cover - exercised only without numpy
+    _np = None
+
+# Hybrid search: score = VECTOR_WEIGHT * cosine + KEYWORD_WEIGHT * normalized BM25,
+# over the best CANDIDATE_POOL memories of each ranking. Was 0.7 / 0.3: on
+# benchmarks/search (scripts/bench_search.py --semantic) 0.85 / 0.15 finds more
+# questions asked in other words, and exact and keyword lookups stay at 100%
+# (identifier matches are ranked first separately; the keyword side is there
+# for rare names an embedding model does not know).
+VECTOR_WEIGHT = 0.85
+KEYWORD_WEIGHT = 0.15
+CANDIDATE_POOL = 50
+# Old rows without a vector embedded during a search, at most this many per search.
+BACKFILL_PER_SEARCH = 64
+# Words the hybrid keyword ranking ignores. Questions are full of them ("what did
+# we decide about the ..."), and matching on them ranks unrelated memories high
+# enough to push out what the vector ranking found. Keyword-only search keeps them.
+STOP_WORDS = frozenset("""
+a about above after again all also am an and any are as at be because been before being below
+between both but by can could did do does doing done down during each few for from further get
+got had has have having he her here hers him his how i if in into is it its itself just me more
+most my no nor not now of off on once only or other our ours out over own same she should so
+some such than that the their theirs them then there these they this those through to too under
+until up us very was we were what when where which while who whom why will with would you your
+yours someone something anything thing things really
+""".split())
+
+
+def _vec_to_blob(vec) -> bytes:
+    """Unit-length float32 bytes, the stored form of an embedding."""
+    if _np is not None:
+        arr = _np.asarray(vec, dtype=_np.float32)
+        norm = float(_np.linalg.norm(arr))
+        return (arr / norm if norm > 0 else arr).astype(_np.float32).tobytes()
+    vals = [float(x) for x in vec]
+    norm = sum(x * x for x in vals) ** 0.5
+    return array("f", [x / norm for x in vals] if norm > 0 else vals).tobytes()
+
+
+def _dot_all(blobs: List[bytes], query_vec: List[float]) -> List[float]:
+    """Dot product of the (unit) query vector with each stored vector."""
+    if _np is not None:
+        matrix = _np.frombuffer(b"".join(blobs), dtype=_np.float32).reshape(len(blobs), -1)
+        return (matrix @ _np.asarray(query_vec, dtype=_np.float32)).tolist()
+    out = []
+    for blob in blobs:
+        vals = array("f")
+        vals.frombytes(blob)
+        out.append(sum(a * b for a, b in zip(vals, query_vec)))
+    return out
+
 
 class SQLiteMemoryBackend(MemoryBackend):
     """
@@ -120,6 +176,8 @@ class SQLiteMemoryBackend(MemoryBackend):
             ("supersedes", "TEXT"),
             ("invalidated_by", "TEXT"),
             ("invalidated_reason", "TEXT"),
+            # Unit-length float32 embedding, written at save time (replaces embedding_json)
+            ("embedding_vec", "BLOB"),
         ]
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
@@ -228,20 +286,18 @@ class SQLiteMemoryBackend(MemoryBackend):
         )
 
     @staticmethod
-    def _embedding_json(vec: List[float]) -> str:
-        # normalize for cosine sim
-        norm = sum(x*x for x in vec) ** 0.5
-        if norm > 0:
-            vec = [x/norm for x in vec]
-        return json.dumps(vec)
+    def _embedding_json(vec) -> bytes:
+        """Kept for callers of the old name (cognicore.history): the stored form of an embedding,
+        now unit-length float32 bytes for ``_insert``."""
+        return _vec_to_blob(vec)
 
     def store(self, entry: MemoryEntry) -> str:
-        embedding_json = None
+        embedding = None
         if self.provider:
-            embedding_json = self._embedding_json(self.provider.embed(entry.text or entry.action))
+            embedding = _vec_to_blob(self.provider.embed(entry.text or entry.action))
 
         with self._get_conn() as conn:
-            entry_id = self._insert(conn, entry, embedding_json)
+            entry_id = self._insert(conn, entry, embedding)
         if self.publish_events:
             event_bus.publish("on_store", entry=entry, entry_id=entry_id)
         return entry_id
@@ -254,10 +310,10 @@ class SQLiteMemoryBackend(MemoryBackend):
         """
         if not entries:
             return []
-        embeddings: List[Optional[str]] = [None] * len(entries)
+        embeddings: List[Optional[bytes]] = [None] * len(entries)
         if self.provider:
             vecs = self.provider.embed_batch([e.text or e.action for e in entries])
-            embeddings = [self._embedding_json(v) for v in vecs]
+            embeddings = [_vec_to_blob(v) for v in vecs]
 
         with self._get_conn() as conn:
             ids = [self._insert(conn, e, emb) for e, emb in zip(entries, embeddings)]
@@ -266,7 +322,7 @@ class SQLiteMemoryBackend(MemoryBackend):
                 event_bus.publish("on_store", entry=entry, entry_id=entry_id)
         return ids
 
-    def _insert(self, conn: sqlite3.Connection, entry: MemoryEntry, embedding_json: Optional[str], *,
+    def _insert(self, conn: sqlite3.Connection, entry: MemoryEntry, embedding: Optional[bytes], *,
                 preserve_timestamp: bool = False) -> str:
         metadata_json = json.dumps(entry.metadata) if entry.metadata else None
         timestamp = entry.timestamp if preserve_timestamp else entry.timestamp or time.time()
@@ -275,7 +331,7 @@ class SQLiteMemoryBackend(MemoryBackend):
         cursor = conn.execute("""
                 INSERT INTO memory_entries (
                     text, category, correct, action, scope, scope_id,
-                    metadata_json, embedding_json, timestamp, relevance,
+                    metadata_json, embedding_vec, timestamp, relevance,
                     state, memory_type, importance, utility_score,
                     retrieval_count, used_count, ignored_count,
                     positive_outcomes, negative_outcomes, last_accessed,
@@ -291,7 +347,7 @@ class SQLiteMemoryBackend(MemoryBackend):
                 entry.scope.value,
                 entry.scope_id,
                 metadata_json,
-                embedding_json,
+                embedding,
                 timestamp,
                 entry.relevance,
                 entry.state,
@@ -338,85 +394,16 @@ class SQLiteMemoryBackend(MemoryBackend):
                 logger.warning(f"Failed to embed query: {e}")
                 query_vec = None
 
-        with self._get_conn() as conn:
-            if query_vec:
-                # Semantic / Hybrid search mode: evaluate across candidate corpus
-                sql = (
-                    "SELECT *, 0 as bm25_score FROM memory_entries "
-                    "WHERE 1=1 AND state NOT IN ('archived', 'deleted')"
+        if query_vec:
+            with self._get_conn() as conn:
+                final_results = self._hybrid_search(
+                    conn, query, query_vec, top_k, category, scope, scope_id, metadata_filters
                 )
-                params = []
-                if category:
-                    sql += " AND category = ?"
-                    params.append(category)
-                if scope:
-                    sql += " AND scope = ?"
-                    params.append(scope.value)
-                if scope_id:
-                    sql += " AND scope_id = ?"
-                    params.append(scope_id)
-                sql += " ORDER BY timestamp DESC LIMIT 5000"
-                rows = conn.execute(sql, params).fetchall()
+            if self.publish_events:
+                event_bus.publish("on_search", query=query, top_k=top_k, results=final_results)
+            return final_results
 
-                if metadata_filters:
-                    filtered_rows = []
-                    for row in rows:
-                        try:
-                            meta = json.loads(row["metadata_json"]) if row["metadata_json"] else {}
-                            if all(meta.get(k) == v for k, v in metadata_filters.items()):
-                                filtered_rows.append(row)
-                        except Exception:
-                            pass
-                    rows = filtered_rows
-
-                if not rows:
-                    return []
-
-                # Calculate BM25 scores across candidate set for normalization
-                bm25_res = self._bm25_search(rows, query, len(rows), category, scope, scope_id, metadata_filters)
-                bm25_map = {r.entry.entry_id: r.score for r in bm25_res}
-                max_bm25 = max(bm25_map.values()) if bm25_map else 1.0
-                max_bm25 = max(max_bm25, 0.001)
-
-                results = []
-                for row in rows:
-                    entry = self._row_to_entry(row)
-                    sim_score = 0.0
-                    if row["embedding_json"]:
-                        try:
-                            vec = json.loads(row["embedding_json"])
-                            if len(vec) == len(query_vec):
-                                sim_score = sum(a*b for a, b in zip(query_vec, vec))
-                        except Exception:
-                            pass
-                    elif self.provider:
-                        # On-the-fly embed and save if missing
-                        try:
-                            text_to_embed = row["text"] or row["action"] or ""
-                            if text_to_embed:
-                                vec = self.provider.embed(text_to_embed)
-                                norm = sum(x*x for x in vec) ** 0.5
-                                if norm > 0:
-                                    vec = [x/norm for x in vec]
-                                sim_score = sum(a*b for a, b in zip(query_vec, vec))
-                                conn.execute("UPDATE memory_entries SET embedding_json = ? WHERE entry_id = ?", 
-                                             (json.dumps(vec), row["entry_id"]))
-                        except Exception:
-                            pass
-                    
-                    sim_score = max(0.0, sim_score)
-                    norm_bm25 = bm25_map.get(entry.entry_id, 0.0) / max_bm25
-                    final_score = 0.7 * sim_score + 0.3 * norm_bm25
-
-                    if final_score > 0.0:
-                        results.append(SearchResult(entry=entry, score=round(final_score, 4), source="hybrid"))
-
-                results.sort(key=lambda x: x.score, reverse=True)
-                final_results = results[:top_k]
-                if self.publish_events:
-                    event_bus.publish("on_search", query=query, top_k=top_k, results=final_results)
-                return final_results
-
+        with self._get_conn() as conn:
             # Lexical / BM25 mode: FTS5 prefix search with full-corpus BM25 fallback
             rows = []
             if query.strip():
@@ -507,6 +494,246 @@ class SQLiteMemoryBackend(MemoryBackend):
             if self.publish_events:
                 event_bus.publish("on_search", query=query, top_k=top_k, results=final_results)
             return final_results
+
+    # ------------------------------------------------------------------
+    # Hybrid search (used when an embedding provider is configured)
+    # ------------------------------------------------------------------
+
+    def _hybrid_search(self, conn, query: str, query_vec: List[float], top_k: int,
+                       category: Optional[str], scope: Optional[MemoryScope],
+                       scope_id: Optional[str],
+                       metadata_filters: Optional[Dict[str, str]]) -> List[SearchResult]:
+        """Blend vector similarity and keyword (BM25) relevance over every active memory.
+
+        score = VECTOR_WEIGHT * cosine + KEYWORD_WEIGHT * BM25 / best BM25, the
+        same blend as before, now without a cap on how many rows are compared and
+        without embedding stored memories during a search. Candidates are the
+        best CANDIDATE_POOL of each ranking.
+
+        When the query names identifiers (an id, version, path or value such as
+        "ENG-4127" or "port 9000") and some memories contain all of them
+        verbatim, those memories score 0.5 + score / 2 and the rest score / 2, so
+        exact lookups stay on top while scores keep the result order and 0..1.
+        """
+        pool = max(CANDIDATE_POOL, top_k * 10)
+        where, params = self._filter_clause(category, scope, scope_id)
+        keyword = self._keyword_scores(conn, query, pool, where, params, metadata_filters)
+        similarity = self._vector_scores(conn, query_vec, where, params, metadata_filters)
+
+        candidates = set(keyword)
+        candidates.update(heapq.nlargest(pool, similarity, key=similarity.__getitem__))
+        best_keyword = max(keyword.values(), default=0.0) or 1.0
+        scores = {}
+        for entry_id in candidates:
+            score = (VECTOR_WEIGHT * max(0.0, similarity.get(entry_id, 0.0))
+                     + KEYWORD_WEIGHT * keyword.get(entry_id, 0.0) / best_keyword)
+            if score > 0.0:
+                scores[entry_id] = min(score, 1.0)
+        if not scores:
+            return []
+
+        identifiers = self._query_identifiers(query)
+        if identifiers:
+            exact = {entry_id for entry_id, text in self._texts(conn, list(scores)).items()
+                     if all(ident in text.lower() for ident in identifiers)}
+            if exact:
+                scores = {entry_id: (0.5 if entry_id in exact else 0.0) + score / 2
+                          for entry_id, score in scores.items()}
+
+        best = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
+        rows = self._rows_by_id(conn, [entry_id for entry_id, _ in best])
+        return [
+            SearchResult(entry=self._row_to_entry(rows[entry_id]), score=round(score, 4), source="hybrid")
+            for entry_id, score in best
+            if entry_id in rows
+        ]
+
+    @staticmethod
+    def _filter_clause(category: Optional[str], scope: Optional[MemoryScope],
+                       scope_id: Optional[str]):
+        """SQL conditions (on table alias ``m``) shared by both hybrid rankings."""
+        where = " AND m.state NOT IN ('archived', 'deleted')"
+        params: List[Any] = []
+        if category:
+            where += " AND m.category = ?"
+            params.append(category)
+        if scope:
+            where += " AND m.scope = ?"
+            params.append(scope.value)
+        if scope_id:
+            where += " AND m.scope_id = ?"
+            params.append(scope_id)
+        return where, params
+
+    @staticmethod
+    def _metadata_matches(metadata_json: Optional[str], metadata_filters: Optional[Dict[str, str]]) -> bool:
+        if not metadata_filters:
+            return True
+        try:
+            meta = json.loads(metadata_json) if metadata_json else {}
+        except Exception:
+            return False
+        return all(meta.get(k) == v for k, v in metadata_filters.items())
+
+    def _keyword_scores(self, conn, query: str, pool: int, where: str, params: List[Any],
+                        metadata_filters: Optional[Dict[str, str]]) -> Dict[int, float]:
+        """entry_id -> BM25 relevance (higher is better) for the best ``pool`` matches.
+
+        Matches any query word, not all of them, ignoring STOP_WORDS.
+        """
+        words = [w for w in re.findall(r"\w+", query) if len(w) > 1 and w.lower() not in STOP_WORDS]
+        if not words:
+            return {}
+        # Quoted so FTS5 never parses user text as syntax; prefix-match words of 3+ letters.
+        match = " OR ".join(f'"{w}"*' if len(w) > 2 else f'"{w}"' for w in words)
+        sql = (
+            "SELECT m.entry_id, m.metadata_json, f.rank FROM memory_fts f "
+            "JOIN memory_entries m ON m.entry_id = f.rowid "
+            "WHERE memory_fts MATCH ?" + where + " ORDER BY f.rank"
+        )  # nosec B608 - `where` is built from fixed column names; values are ? parameters
+        args: List[Any] = [match, *params]
+        if not metadata_filters:
+            sql += " LIMIT ?"
+            args.append(pool)
+        try:
+            rows = conn.execute(sql, args).fetchall()
+        except sqlite3.Error as e:
+            logger.warning(f"FTS5 keyword ranking failed: {e}")
+            return {}
+        matches = [row for row in rows if self._metadata_matches(row["metadata_json"], metadata_filters)]
+        # FTS5 rank is BM25 negated (lower is better)
+        return {row["entry_id"]: max(0.0, -row["rank"]) for row in matches[:pool]}
+
+    def _vector_scores(self, conn, query_vec: List[float], where: str, params: List[Any],
+                       metadata_filters: Optional[Dict[str, str]]) -> Dict[int, float]:
+        """entry_id -> cosine similarity, for every active memory with a vector.
+
+        Vectors are stored as float32 blobs at save time. Rows saved before that
+        (JSON vectors) are converted here once; rows with no vector, or one from a
+        different model, are embedded a batch at a time (BACKFILL_PER_SEARCH) so
+        an old database catches up without one slow search. Until then those rows
+        are still found by the keyword ranking.
+        """
+        dim = len(query_vec)
+        sql = (
+            "SELECT m.entry_id, m.embedding_vec, "
+            "CASE WHEN m.embedding_vec IS NULL THEN m.embedding_json END AS legacy_json"
+            + (", m.metadata_json" if metadata_filters else "")
+            + " FROM memory_entries m WHERE 1=1" + where
+        )  # nosec B608 - fixed column names only; values are ? parameters
+        ids: List[int] = []
+        blobs: List[bytes] = []
+        converted: List[tuple] = []
+        missing: List[int] = []
+        for row in conn.execute(sql, params):
+            if metadata_filters and not self._metadata_matches(row["metadata_json"], metadata_filters):
+                continue
+            blob = row["embedding_vec"]
+            if blob is None and row["legacy_json"]:
+                try:
+                    blob = _vec_to_blob(json.loads(row["legacy_json"]))
+                    converted.append((blob, row["entry_id"]))
+                except Exception:
+                    blob = None
+            if blob is None or len(blob) != dim * 4:
+                missing.append(row["entry_id"])
+                continue
+            ids.append(row["entry_id"])
+            blobs.append(blob)
+
+        if converted:
+            conn.executemany("UPDATE memory_entries SET embedding_vec = ? WHERE entry_id = ?", converted)
+        if missing:
+            for entry_id, blob in self._embed_rows(conn, missing[:BACKFILL_PER_SEARCH]):
+                ids.append(entry_id)
+                blobs.append(blob)
+        if not ids:
+            return {}
+        return dict(zip(ids, _dot_all(blobs, query_vec)))
+
+    def _embed_rows(self, conn, entry_ids: List[int]) -> List[tuple]:
+        """Embed the given rows, save their vectors, and return (entry_id, blob) pairs."""
+        if not entry_ids or not self.provider:
+            return []
+        texts = self._texts(conn, entry_ids, include_action=True)
+        todo = [(entry_id, texts[entry_id]) for entry_id in entry_ids if texts.get(entry_id)]
+        if not todo:
+            return []
+        try:
+            vecs = self.provider.embed_batch([text for _, text in todo])
+        except Exception as e:
+            logger.warning(f"Embedding backfill failed: {e}")
+            return []
+        pairs = [(entry_id, _vec_to_blob(vec)) for (entry_id, _), vec in zip(todo, vecs)]
+        conn.executemany("UPDATE memory_entries SET embedding_vec = ? WHERE entry_id = ?",
+                         [(blob, entry_id) for entry_id, blob in pairs])
+        return pairs
+
+    def backfill_embeddings(self, batch_size: int = 256) -> int:
+        """Embed every active memory that has no vector from the current provider.
+
+        Search does this a little at a time; run it once after enabling an
+        embedding provider (or changing its model) to finish the work up front.
+        Returns the number of memories embedded.
+        """
+        if not self.provider:
+            return 0
+        dim = self.provider.dimension
+        done = 0
+        last_id = 0
+        while True:
+            with self._get_conn() as conn:
+                rows = conn.execute(
+                    "SELECT entry_id, embedding_vec FROM memory_entries "
+                    "WHERE entry_id > ? AND state NOT IN ('archived', 'deleted') ORDER BY entry_id LIMIT ?",
+                    (last_id, batch_size * 4),
+                ).fetchall()
+                if not rows:
+                    return done
+                last_id = rows[-1]["entry_id"]
+                stale = [r["entry_id"] for r in rows
+                         if r["embedding_vec"] is None or len(r["embedding_vec"]) != dim * 4]
+                for start in range(0, len(stale), batch_size):
+                    done += len(self._embed_rows(conn, stale[start:start + batch_size]))
+
+    def _texts(self, conn, entry_ids: List[int], include_action: bool = False) -> Dict[int, str]:
+        """entry_id -> text (or action, when the text is empty and include_action is set)."""
+        out: Dict[int, str] = {}
+        for start in range(0, len(entry_ids), 500):
+            chunk = entry_ids[start:start + 500]
+            marks = ",".join("?" * len(chunk))  # placeholder count only; ids are parameters
+            for row in conn.execute(
+                f"SELECT entry_id, text, action FROM memory_entries WHERE entry_id IN ({marks})",  # nosec B608
+                chunk,
+            ):
+                out[row["entry_id"]] = (row["text"] or (row["action"] if include_action else "") or "")
+        return out
+
+    def _rows_by_id(self, conn, entry_ids: List[int]) -> Dict[int, sqlite3.Row]:
+        if not entry_ids:
+            return {}
+        marks = ",".join("?" * len(entry_ids))  # placeholder count only; ids are parameters
+        rows = conn.execute(
+            f"SELECT * FROM memory_entries WHERE entry_id IN ({marks})", entry_ids  # nosec B608
+        ).fetchall()
+        return {row["entry_id"]: row for row in rows}
+
+    @staticmethod
+    def _query_identifiers(query: str) -> List[str]:
+        """Words in the query that look like ids, versions, paths or values.
+
+        A word counts when it contains a digit or one of ``_ . / : # -`` inside it,
+        e.g. "ENG-4127", "1.26.4", "auth/config.py", "COGNICORE_USE_SEMANTIC", "9000".
+        Returned lower-cased, with surrounding punctuation stripped.
+        """
+        out = []
+        for raw in query.split():
+            word = raw.strip("\"'`,;!?()[]{}<>").rstrip(".:")
+            if len(word) < 2:
+                continue
+            if any(ch.isdigit() for ch in word) or re.search(r"\w[_./:#-]\w", word) or word.startswith("#"):
+                out.append(word.lower())
+        return out
 
     # ------------------------------------------------------------------
     # BM25 Semantic Search (zero extra deps, uses stdlib math only)

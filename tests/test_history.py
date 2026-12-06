@@ -263,7 +263,7 @@ def test_semantic_retrieval_with_local_embedding_provider(tmp_path):
     ]}]), consent=True)
     match, = engine.search("optimization")
     assert match["text"] == "Can we speed up tractography?"
-    assert match["relevance"] == pytest.approx(0.7)
+    assert 0 < match["relevance"] <= 1  # the scale belongs to the search backend, not to history
 
 
 def test_rest_authorization_import_and_deletion(monkeypatch, tmp_path):

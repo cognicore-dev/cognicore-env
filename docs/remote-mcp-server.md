@@ -66,7 +66,7 @@ Roles: owner, editor, viewer. Each team's memory is its own database (`team_<has
 | `GOOGLE_CLIENT_SECRET` | No | From the Google OAuth client. |
 | `COGNICORE_PUBLIC_URL` | Yes | Public origin, e.g. `https://mcp.cognicoree.tech`. Must match the origin of the provider callback URLs. |
 | `COGNICORE_DATA_DIR` | Set by the Dockerfile | `/data/cognicore`. Memories go to `$COGNICORE_DATA_DIR/remote`, so mount a persistent volume at `/data`. |
-| `COGNICORE_USE_SEMANTIC` | No | `0` to skip loading sentence-transformers. |
+| `COGNICORE_USE_SEMANTIC` | No | `0` to skip loading sentence-transformers. When it loads, search fuses keyword and embedding rankings (RRF), embeds memories when they are saved, and embeds older memories a batch per search (or all at once with `SQLiteMemoryBackend.backfill_embeddings()`). |
 | `COGNICORE_MAX_DOCUMENTS` | No | Documents per account. Default `100`. |
 | `COGNICORE_DOCUMENT_FILE_HOSTS` | No | Comma-separated host suffixes the server may download attached files from. Default `oaiusercontent.com,openai.com`. |
 | `COGNICORE_IMAGE_OCR` | No | `0` turns off OCR of images and scanned PDF pages. On by default; it runs on this server and nothing leaves it. |

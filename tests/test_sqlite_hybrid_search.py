@@ -1,0 +1,251 @@
+"""Hybrid search in SQLiteMemoryBackend: keyword + vector rankings fused with RRF.
+
+These pin what the hybrid path must keep (exact lookups first, filters, score
+bounds) and what it fixes (no 5,000-row cap, no embedding during search, old
+rows converted or backfilled). The providers here are tiny fakes so the tests
+need no ML packages.
+"""
+
+import hashlib
+import json
+from pathlib import Path
+from typing import List
+
+import pytest
+
+from cognicore.memory import sqlite_backend as sb
+from cognicore.memory.base import EmbeddingProvider, MemoryEntry, MemoryScope
+from cognicore.memory.sqlite_backend import SQLiteMemoryBackend
+
+SEARCH_SET = json.loads(
+    (Path(__file__).resolve().parent.parent / "benchmarks" / "search" / "search_set.json").read_text(encoding="utf-8")
+)
+
+
+class HashedProvider(EmbeddingProvider):
+    """Each word hashes into one of 64 buckets: noisy vectors, deterministic."""
+
+    def __init__(self, dim: int = 64):
+        self.dim = dim
+        self.single = 0
+        self.batched = 0
+
+    def _vec(self, text: str) -> List[float]:
+        vec = [0.0] * self.dim
+        for tok in text.lower().split():
+            vec[int(hashlib.md5(tok.encode()).hexdigest(), 16) % self.dim] += 1.0
+        return vec
+
+    def embed(self, text: str) -> List[float]:
+        self.single += 1
+        return self._vec(text)
+
+    def embed_batch(self, texts: List[str]) -> List[List[float]]:
+        self.batched += len(texts)
+        return [self._vec(t) for t in texts]
+
+    @property
+    def dimension(self) -> int:
+        return self.dim
+
+
+class ConceptProvider(EmbeddingProvider):
+    """Texts that mention a word from the same concept get the same direction.
+
+    Lets a test find a memory by meaning when it shares no word with the query,
+    which only the vector ranking can do.
+    """
+
+    CONCEPTS = [{"ocean", "sea", "waves"}, {"car", "vehicle", "truck"}]
+
+    def embed(self, text: str) -> List[float]:
+        words = set(text.lower().split())
+        vec = [0.01, 0.0, 0.0]
+        for i, concept in enumerate(self.CONCEPTS, start=1):
+            if words & concept:
+                vec[i] = 1.0
+        return vec
+
+    def embed_batch(self, texts: List[str]) -> List[List[float]]:
+        return [self.embed(t) for t in texts]
+
+    @property
+    def dimension(self) -> int:
+        return 3
+
+
+def _load_search_set(backend, filler: int = 0):
+    ids = backend.store_many([MemoryEntry(text=m["text"], category="general", timestamp=1000 + i)
+                              for i, m in enumerate(SEARCH_SET["memories"])])
+    id_map = dict(zip(ids, (m["id"] for m in SEARCH_SET["memories"])))
+    if filler:
+        backend.store_many([MemoryEntry(text=f"Note {i}: the weekly planning item was moved", timestamp=5000 + i)
+                            for i in range(filler)])
+    return id_map
+
+
+@pytest.mark.parametrize("provider", [None, HashedProvider()], ids=["keyword", "hybrid"])
+def test_exact_lookups_stay_first(tmp_path, provider):
+    """Every id/version/path query returns its memory first, with and without embeddings."""
+    backend = SQLiteMemoryBackend(str(tmp_path / "m.db"), provider=provider)
+    id_map = _load_search_set(backend, filler=300)
+    for q in (q for q in SEARCH_SET["queries"] if q["kind"] == "exact"):
+        results = backend.search(q["q"], top_k=5)
+        assert results, q["q"]
+        assert id_map.get(results[0].entry.entry_id) == q["expect"], (q["q"], results[0].entry.text)
+        if provider:  # an exact match scores in the top half, everything else below it
+            assert results[0].score >= 0.5
+
+
+def test_keyword_side_ignores_stop_words(tmp_path):
+    """A question's filler words must not make unrelated memories look like keyword hits."""
+    backend = SQLiteMemoryBackend(str(tmp_path / "m.db"), provider=ConceptProvider())
+    backend.store(MemoryEntry(text="what we did with the build was not good"))
+    target = backend.store(MemoryEntry(text="the sea was calm"))
+    results = backend.search("what did we do about the ocean", top_k=2)
+    assert results[0].entry.entry_id == target
+
+
+def test_keyword_queries_stay_in_top_five(tmp_path):
+    backend = SQLiteMemoryBackend(str(tmp_path / "m.db"), provider=HashedProvider())
+    id_map = _load_search_set(backend, filler=300)
+    for q in (q for q in SEARCH_SET["queries"] if q["kind"] == "keyword"):
+        ranked = [id_map.get(r.entry.entry_id) for r in backend.search(q["q"], top_k=5)]
+        assert q["expect"] in ranked, (q["q"], ranked)
+
+
+def test_old_memory_found_by_meaning_past_5000_newer_rows(tmp_path):
+    """The old cap only looked at the newest 5,000 rows; the oldest memory must still be found."""
+    backend = SQLiteMemoryBackend(str(tmp_path / "m.db"), provider=ConceptProvider())
+    target = backend.store(MemoryEntry(text="the sea was calm on launch day", timestamp=1.0))
+    backend.store_many([MemoryEntry(text=f"filler note {i}", timestamp=10.0 + i) for i in range(5100)])
+
+    results = backend.search("ocean", top_k=3)  # shares no word with the target
+    assert results and results[0].entry.entry_id == target
+
+
+def test_search_does_not_embed_stored_memories(tmp_path):
+    provider = HashedProvider()
+    backend = SQLiteMemoryBackend(str(tmp_path / "m.db"), provider=provider)
+    backend.store_many([MemoryEntry(text=f"deploy note {i}") for i in range(20)])
+    provider.single = provider.batched = 0
+
+    backend.search("deploy note", top_k=5)
+    assert provider.single == 1  # the query
+    assert provider.batched == 0
+
+
+def test_vectors_stored_as_unit_float32(tmp_path):
+    backend = SQLiteMemoryBackend(str(tmp_path / "m.db"), provider=HashedProvider(dim=64))
+    backend.store(MemoryEntry(text="alpha beta gamma"))
+    with backend._get_conn() as conn:
+        row = conn.execute("SELECT embedding_vec, embedding_json FROM memory_entries").fetchone()
+    assert len(row["embedding_vec"]) == 64 * 4
+    assert row["embedding_json"] is None
+    assert sum(x * x for x in sb._dot_all([row["embedding_vec"]], [1.0] * 64)) > 0
+
+
+def _insert_legacy_row(backend, text, embedding_json=None):
+    with backend._get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO memory_entries (text, category, scope, timestamp, state, embedding_json) "
+            "VALUES (?, 'general', 'global', 1.0, 'candidate', ?)",
+            (text, embedding_json),
+        )
+        return str(cur.lastrowid)
+
+
+def test_legacy_json_vectors_are_converted_without_embedding(tmp_path):
+    provider = ConceptProvider()
+    backend = SQLiteMemoryBackend(str(tmp_path / "m.db"), provider=provider)
+    old = _insert_legacy_row(backend, "the sea was calm", json.dumps(provider.embed("the sea was calm")))
+
+    results = backend.search("ocean", top_k=1)
+    assert results and results[0].entry.entry_id == old
+    with backend._get_conn() as conn:
+        assert conn.execute("SELECT embedding_vec FROM memory_entries WHERE entry_id = ?", (old,)).fetchone()[0]
+
+
+def test_rows_without_vectors_are_backfilled_a_batch_per_search(tmp_path, monkeypatch):
+    monkeypatch.setattr(sb, "BACKFILL_PER_SEARCH", 3)
+    provider = HashedProvider()
+    backend = SQLiteMemoryBackend(str(tmp_path / "m.db"), provider=provider)
+    for i in range(10):
+        _insert_legacy_row(backend, f"legacy memory {i}")
+
+    def missing():
+        with backend._get_conn() as conn:
+            return conn.execute("SELECT COUNT(*) FROM memory_entries WHERE embedding_vec IS NULL").fetchone()[0]
+
+    assert backend.search("legacy memory", top_k=5)  # keyword ranking finds them meanwhile
+    assert missing() == 7
+    assert backend.backfill_embeddings(batch_size=4) == 7
+    assert missing() == 0
+    assert backend.backfill_embeddings() == 0
+
+
+def test_changing_model_dimension_reembeds(tmp_path):
+    path = str(tmp_path / "m.db")
+    SQLiteMemoryBackend(path, provider=HashedProvider(dim=16)).store(MemoryEntry(text="alpha"))
+    backend = SQLiteMemoryBackend(path, provider=HashedProvider(dim=32))
+    assert backend.backfill_embeddings() == 1
+    with backend._get_conn() as conn:
+        assert len(conn.execute("SELECT embedding_vec FROM memory_entries").fetchone()[0]) == 32 * 4
+
+
+def test_filters_apply_to_both_rankings(tmp_path):
+    backend = SQLiteMemoryBackend(str(tmp_path / "m.db"), provider=ConceptProvider())
+    backend.store(MemoryEntry(text="sea trip notes", category="travel", metadata={"team": "a"}))
+    keep = backend.store(MemoryEntry(text="sea trip notes", category="travel", metadata={"team": "b"},
+                                     scope=MemoryScope.PROJECT, scope_id="p1"))
+    backend.store(MemoryEntry(text="sea trip notes", category="work", metadata={"team": "b"}))
+    archived = backend.store(MemoryEntry(text="sea trip notes", category="travel", metadata={"team": "b"}))
+    backend.update(archived, state="archived")
+
+    results = backend.search("ocean sea", top_k=10, category="travel", metadata_filters={"team": "b"})
+    assert [r.entry.entry_id for r in results] == [keep]
+    results = backend.search("ocean sea", top_k=10, scope=MemoryScope.PROJECT, scope_id="p1")
+    assert [r.entry.entry_id for r in results] == [keep]
+
+
+def test_hybrid_scores_bounded_and_sorted(tmp_path):
+    backend = SQLiteMemoryBackend(str(tmp_path / "m.db"), provider=HashedProvider())
+    _load_search_set(backend)
+    for q in SEARCH_SET["queries"]:
+        results = backend.search(q["q"], top_k=5)
+        scores = [r.score for r in results]
+        assert scores
+        assert all(0.0 < s <= 1.0 for s in scores)
+        assert scores == sorted(scores, reverse=True)
+        assert all(r.source == "hybrid" for r in results)
+        assert len(results) <= 5
+
+
+def test_fts_syntax_in_query_is_safe(tmp_path, caplog):
+    backend = SQLiteMemoryBackend(str(tmp_path / "m.db"), provider=HashedProvider())
+    backend.store(MemoryEntry(text="payments-api NOT ready (see OR notes)"))
+    for query in ['payments-api', 'NOT OR AND', '"unbalanced', '***', 'a']:
+        backend.search(query, top_k=3)
+    assert "FTS5 keyword ranking failed" not in caplog.text
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("ENG-4127", ["eng-4127"]),
+    ("PR #228", ["#228"]),
+    ("port 9000", ["9000"]),
+    ("auth/config.py", ["auth/config.py"]),
+    ("what is COGNICORE_USE_SEMANTIC?", ["cognicore_use_semantic"]),
+    ("numpy 1.26.4.", ["1.26.4"]),
+    ("why did we pick sqlite", []),
+])
+def test_query_identifiers(query, expected):
+    assert SQLiteMemoryBackend._query_identifiers(query) == expected
+
+
+def test_pure_python_fallback_matches_numpy(monkeypatch):
+    vecs = [[1.0, 2.0, 2.0], [0.0, 3.0, 4.0]]
+    query = [1.0, 0.0, 0.0]
+    with_numpy = sb._dot_all([sb._vec_to_blob(v) for v in vecs], query)
+    monkeypatch.setattr(sb, "_np", None)
+    without = sb._dot_all([sb._vec_to_blob(v) for v in vecs], query)
+    assert without == pytest.approx(with_numpy, abs=1e-6)
