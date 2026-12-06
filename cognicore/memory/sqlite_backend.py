@@ -2,6 +2,7 @@ import heapq
 import json
 import logging
 import math
+import os
 import re
 import sqlite3
 import time
@@ -43,6 +44,17 @@ some such than that the their theirs them then there these they this those throu
 until up us very was we were what when where which while who whom why will with would you your
 yours someone something anything thing things really
 """.split())
+
+
+MEANING_ONLY_KEEP = 0.6  # hybrid results below this share of the best score are dropped ...
+KEYWORD_KEEP = 0.5  # ... unless their keyword score is at least this share of the best keyword score
+
+
+def _meaning_only_keep() -> float:
+    try:
+        return float(os.environ.get("COGNICORE_MEANING_ONLY_KEEP", MEANING_ONLY_KEEP))
+    except ValueError:
+        return MEANING_ONLY_KEEP
 
 
 AS_OF_POOL_FACTOR = 20  # search(question_timestamp=...) ranks this many times top_k before dropping later memories
@@ -549,6 +561,18 @@ class SQLiteMemoryBackend(MemoryBackend):
             if exact:
                 scores = {entry_id: (0.5 if entry_id in exact else 0.0) + score / 2
                           for entry_id, score in scores.items()}
+
+        # Embeddings rate every memory, so without a floor each recall is padded to top_k with
+        # weak look-alikes (+56% tokens on benchmarks/answers). A memory is kept when its score
+        # is close to the best one, or when it is a strong keyword match (what keyword search
+        # alone ranks well). Both compare with the best of the whole search, not of top_k, so
+        # search still ranks then cuts and search(n)[:k] == search(k).
+        keep = _meaning_only_keep()
+        if keep > 0:
+            floor = keep * max(scores.values())
+            strong = KEYWORD_KEEP * best_keyword
+            scores = {entry_id: score for entry_id, score in scores.items()
+                      if score >= floor or keyword.get(entry_id, 0.0) >= strong}
 
         best = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
         rows = self._rows_by_id(conn, [entry_id for entry_id, _ in best])

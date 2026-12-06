@@ -249,3 +249,32 @@ def test_pure_python_fallback_matches_numpy(monkeypatch):
     monkeypatch.setattr(sb, "_np", None)
     without = sb._dot_all([sb._vec_to_blob(v) for v in vecs], query)
     assert without == pytest.approx(with_numpy, abs=1e-6)
+
+
+def test_weak_meaning_only_matches_do_not_pad_the_results(tmp_path, monkeypatch):
+    """Embeddings rate every memory; ones far below the best, with no strong keyword match, are dropped."""
+    from cognicore.memory.base import MemoryEntry as _Entry
+    from cognicore.memory.sqlite_backend import SQLiteMemoryBackend as _Backend
+
+    monkeypatch.delenv("COGNICORE_MEANING_ONLY_KEEP", raising=False)
+
+    class Provider:
+        dimension = 2
+
+        def embed(self, text):
+            return [1.0, 0.0] if "retry" in text.lower() or "retries" in text.lower() else [0.3, 1.0]
+
+        def embed_batch(self, texts):
+            return [self.embed(t) for t in texts]
+
+    backend = _Backend(str(tmp_path / "m.db"), provider=Provider())
+    backend.store(_Entry(text="Billing retries failed charges three times", category="general"))
+    for i in range(6):
+        backend.store(_Entry(text=f"Unrelated note {i} about the office move", category="general"))
+    found = [r.entry.text for r in backend.search("how often do we retry payments", top_k=5)]
+    assert found == ["Billing retries failed charges three times"]
+    assert [r.entry.entry_id for r in backend.search("office move", top_k=10)][:3] == \
+        [r.entry.entry_id for r in backend.search("office move", top_k=3)]  # still rank-then-cut
+
+    monkeypatch.setenv("COGNICORE_MEANING_ONLY_KEEP", "0")  # the switch restores padding
+    assert len(backend.search("how often do we retry payments", top_k=5)) == 5
