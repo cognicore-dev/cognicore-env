@@ -437,8 +437,11 @@ def cognicore_remember(text: str, ctx: Context, category: str = "", scope: str =
     except ValueError:
         return "Error: scope must be 'user' or 'project'."
 
+    from cognicore.memory.consolidate import remember as store_fact
+
     facts = decompose(text)
     ids = []
+    notes = []  # facts that repeated or updated a saved one
     cats_detected = set()
     for fact in facts:
         # Auto-categorize if no category provided
@@ -455,13 +458,20 @@ def cognicore_remember(text: str, ctx: Context, category: str = "", scope: str =
             scope_id="",
             memory_type="semantic"
         )
-        ids.append(str(backend.store(entry)))
+        entry_id, action, replaced = store_fact(backend, entry)
+        ids.append(entry_id)
+        if action == "duplicate":
+            notes.append(f"id={entry_id} was already saved")
+        elif action == "updated":
+            notes.append(f"id={entry_id} replaces id={replaced}")
 
     cat_str = ",".join(sorted(cats_detected))
     if len(ids) == 1:
         res = f"Stored 1 fact (id={ids[0]}, cat={cat_str})"
     else:
         res = f"Stored {len(ids)} facts (ids={','.join(ids)}, cats={cat_str})"
+    if notes:
+        res += ". " + "; ".join(notes) + "."
     return res
 
 

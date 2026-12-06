@@ -319,6 +319,34 @@ def lean_results(backend, query: str, pool: Sequence[SearchResult], top_k: int,
 
 # --- entry point ----------------------------------------------------------------------------
 
+def prefer_current(pool: Sequence[SearchResult]) -> List[SearchResult]:
+    """Show the current version of an updated fact (cognicore.memory.consolidate).
+
+    A fact replaced by one that is also in the pool gives its place to the replacement
+    (which is then not repeated further down). A replaced fact whose replacement did not
+    match the query stays, labelled outdated, so nothing the search found is lost.
+    """
+    by_id = {str(r.entry.entry_id): r for r in pool}
+    out: List[SearchResult] = []
+    placed = set()
+    for r in pool:
+        rid = str(r.entry.entry_id)
+        if rid in placed:
+            continue
+        newer = by_id.get(str(r.entry.invalidated_by)) if r.entry.invalidated_by else None
+        if newer is not None:
+            if str(newer.entry.entry_id) not in placed:
+                placed.add(str(newer.entry.entry_id))
+                out.append(SearchResult(entry=newer.entry, score=max(r.score, newer.score), source=newer.source))
+            placed.add(rid)
+            continue
+        if r.entry.invalidated_by:
+            r = _with_text(r, f"[outdated: replaced by id={r.entry.invalidated_by}] {r.entry.text}")
+        placed.add(rid)
+        out.append(r)
+    return out
+
+
 def compact_search(backend, query: str, top_k: int = 5, spend: float = None, mode: Optional[str] = None,
                    **filters) -> List[SearchResult]:
     """``backend.search`` for a recall, in the requested (or configured) mode.
@@ -335,9 +363,9 @@ def compact_search(backend, query: str, top_k: int = 5, spend: float = None, mod
     spend = extra_spend() if spend is None else spend
     if mode == "rich":
         keep = top_k * RICH_FACTOR
-        pool = backend.search(query, top_k=keep * 2, **filters)
+        pool = prefer_current(backend.search(query, top_k=keep * 2, **filters))
         return compact_results(pool[:keep], pool[keep:], spend)
-    pool = backend.search(query, top_k=top_k * POOL_FACTOR, **filters)
+    pool = prefer_current(backend.search(query, top_k=top_k * POOL_FACTOR, **filters))
     if mode == "lean":
         return lean_results(backend, query, pool, top_k, lean_share())
     return compact_results(pool[:top_k], pool[top_k:], spend)
