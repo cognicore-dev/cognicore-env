@@ -83,6 +83,8 @@ def fetch_model(folder: Path | None = None) -> Path:
 class OnnxMiniLMProvider(EmbeddingProvider):
     """Mean-pooled, unit-length MiniLM embeddings (384 dimensions) on ONNX Runtime."""
 
+    max_tokens = MAX_TOKENS  # longer text is truncated; search ranks such memories by keywords
+
     def __init__(self, download: bool = False):
         try:
             import numpy as np

@@ -330,3 +330,29 @@ def test_background_embedding_never_recreates_a_deleted_database(tmp_path):
     sb._embed_later(backend, [1])
     sb.wait_for_embeddings()
     assert not backend.db_path.exists()
+
+
+class _WindowProvider:
+    """Short "meaning" texts and the query "zebra" point the same way; everything else is orthogonal."""
+
+    dimension = 3
+    max_tokens = 50
+
+    def embed(self, text):
+        return [1.0, 0.0, 0.0] if text == "zebra" or "meaning" in text else [0.0, 1.0, 0.0]
+
+    def embed_batch(self, texts):
+        return [self.embed(t) for t in texts]
+
+
+def test_memories_longer_than_the_model_window_are_ranked_by_keywords(tmp_path):
+    from cognicore.memory import sqlite_backend as sb
+    from cognicore.memory.base import MemoryEntry as _Entry
+
+    backend = sb.SQLiteMemoryBackend(str(tmp_path / "w.db"), provider=_WindowProvider())
+    long_id = backend.store(_Entry(text="We talked about the zebra exhibit. " + "filler words " * 60))
+    short_id = backend.store(_Entry(text="a meaning match with no shared words"))
+    ranked = [r.entry.entry_id for r in backend.search("zebra", top_k=2)]
+    # The long memory's vector saw only its start; its keyword match ranks it first, the
+    # short memory still comes back on meaning.
+    assert ranked == [long_id, short_id]

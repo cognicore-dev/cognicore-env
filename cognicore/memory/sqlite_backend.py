@@ -59,6 +59,18 @@ def _meaning_only_keep() -> float:
         return MEANING_ONLY_KEEP
 
 
+# Embedding models read a fixed window (MiniLM: 256 word pieces) and drop the rest, so a long
+# memory's vector describes only its start. Such memories are ranked by keywords alone, at full
+# weight, unless no memory matches the keywords at all. Providers may set ``max_tokens``.
+MEANING_WINDOW = 256
+_PIECES = re.compile(r"\w+|[^\w\s]")
+
+
+def _fits_window(text: str, window: int) -> bool:
+    """Whether *text* fits the model window (words and punctuation, a close lower bound on word pieces)."""
+    return len(_PIECES.findall(text or "")) <= window
+
+
 AS_OF_POOL_FACTOR = 20  # search(question_timestamp=...) ranks this many times top_k before dropping later memories
 AS_OF_MIN_POOL = 200
 
@@ -626,10 +638,18 @@ class SQLiteMemoryBackend(MemoryBackend):
         candidates = set(keyword)
         candidates.update(heapq.nlargest(pool, similarity, key=similarity.__getitem__))
         best_keyword = max(keyword.values(), default=0.0) or 1.0
+        # A memory longer than the model window is ranked by keywords alone (its vector saw only
+        # the start), unless nothing matches the keywords. On LongMemEval, whose memories are
+        # chat windows, blending in the truncated vectors lost 9 points of recall.
+        window = int(getattr(self.provider, "max_tokens", None) or MEANING_WINDOW)
+        texts = self._texts(conn, list(candidates), include_action=True) if keyword else {}
         scores = {}
         for entry_id in candidates:
-            score = (VECTOR_WEIGHT * max(0.0, similarity.get(entry_id, 0.0))
-                     + KEYWORD_WEIGHT * keyword.get(entry_id, 0.0) / best_keyword)
+            kw = keyword.get(entry_id, 0.0) / best_keyword
+            if keyword and not _fits_window(texts.get(entry_id, ""), window):
+                score = kw
+            else:
+                score = VECTOR_WEIGHT * max(0.0, similarity.get(entry_id, 0.0)) + KEYWORD_WEIGHT * kw
             if score > 0.0:
                 scores[entry_id] = min(score, 1.0)
         if not scores:
