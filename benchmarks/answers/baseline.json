@@ -1,0 +1,57 @@
+{
+  "filler": 1000,
+  "questions": 53,
+  "accuracy": 0.849,
+  "kinds": {
+    "as_of": {
+      "accuracy": 1.0,
+      "n": 5,
+      "failed": []
+    },
+    "distinct": {
+      "accuracy": 1.0,
+      "n": 6,
+      "failed": []
+    },
+    "exact": {
+      "accuracy": 1.0,
+      "n": 12,
+      "failed": []
+    },
+    "fact": {
+      "accuracy": 1.0,
+      "n": 1,
+      "failed": []
+    },
+    "keyword": {
+      "accuracy": 1.0,
+      "n": 10,
+      "failed": []
+    },
+    "paraphrase": {
+      "accuracy": 0.429,
+      "n": 14,
+      "failed": [
+        "why did we not go with a heavier relational database server",
+        "users getting kicked out of their session too quickly",
+        "what happens when someone sends a really big file",
+        "how should credentials and API keys be handled",
+        "how fast do we have to answer high priority customer complaints",
+        "what was decided about the query language for our API",
+        "how do we write the text of our git history entries",
+        "where do periodic jobs get scheduled on the server"
+      ]
+    },
+    "repeat": {
+      "accuracy": 1.0,
+      "n": 1,
+      "failed": []
+    },
+    "update": {
+      "accuracy": 1.0,
+      "n": 4,
+      "failed": []
+    }
+  },
+  "tokens_per_recall": 93.6
+}

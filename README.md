@@ -290,6 +290,10 @@ Compact recall on all 1,000 LongMemEval questions, compared with plain search at
 
 Reproduce with `benchmarks/longmemeval/compare_recall.py`.
 
+### Answer-accuracy gate
+
+`benchmarks/answers/answer_gate.py` checks what a model answering from recall would actually see: across 53 questions (exact lookups, keywords, paraphrases, updated values, "as of" dates, repeated and look-alike facts) among 1,000 other memories, the recalled text must contain the right answer and must not present an outdated value as current. It runs offline with keyword search, and CI fails if accuracy for any kind of question drops or tokens per recall rise by more than 5% against `benchmarks/answers/baseline.json`. Keyword search answers 100% of every kind except paraphrases (43%); that is what the embeddings above are for.
+
 ## Documentation and support
 
 - [CLI and configuration](plugins/cognicore/README.md) · [Architecture](docs/architecture.md) · [Integrations guide](docs/integrations.md)

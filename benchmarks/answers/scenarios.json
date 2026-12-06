@@ -1,0 +1,96 @@
+{
+  "description": "Answer-accuracy scenarios for recall. Facts are saved in order through cognicore.memory.consolidate.remember, on the given dates. A question passes when the recalled text contains every 'answer' string and does not present any 'stale' string as current (an '[outdated: ...]' label is fine). Kinds: update (a value changed), as_of (what was true at a date), repeat (a fact saved again), distinct (similar facts about different things), fact (a plain lookup).",
+  "now": "2026-12-01",
+  "scenarios": [
+    {
+      "facts": [
+        ["2026-01-10", "Staging deploys on Fridays"],
+        ["2026-05-02", "Staging deploys on Mondays"]
+      ],
+      "questions": [
+        {"q": "when does staging deploy", "kind": "update", "answer": ["Mondays"], "stale": ["Fridays"]},
+        {"q": "when did staging deploy as of March 2026", "kind": "as_of", "answer": ["Fridays"], "stale": ["Mondays"]},
+        {"q": "staging deploy day as of 2026-06-01", "kind": "as_of", "answer": ["Mondays"], "stale": ["Fridays"]}
+      ]
+    },
+    {
+      "facts": [
+        ["2026-02-01", "The payments API timeout is 10s"],
+        ["2026-04-15", "The payments API timeout is 30s"],
+        ["2026-09-20", "The payments API timeout is 45s"]
+      ],
+      "questions": [
+        {"q": "payments API timeout", "kind": "update", "answer": ["45s"], "stale": ["10s", "30s"]},
+        {"q": "payments API timeout as of May 2026", "kind": "as_of", "answer": ["30s"], "stale": ["10s", "45s"]},
+        {"q": "what was the payments API timeout back in February 2026", "kind": "as_of", "answer": ["10s"], "stale": ["30s", "45s"]}
+      ]
+    },
+    {
+      "facts": [
+        ["2026-03-01", "We pin Postgres 15 in production"],
+        ["2026-08-01", "We pin Postgres 16 in production"]
+      ],
+      "questions": [
+        {"q": "which Postgres version is pinned in production", "kind": "update", "answer": ["Postgres 16"], "stale": ["Postgres 15"]},
+        {"q": "Postgres version in production as of April 2026", "kind": "as_of", "answer": ["Postgres 15"], "stale": ["Postgres 16"]}
+      ]
+    },
+    {
+      "facts": [
+        ["2026-02-10", "Dark mode is disabled by default"],
+        ["2026-07-10", "Dark mode is enabled by default"]
+      ],
+      "questions": [
+        {"q": "is dark mode on by default", "kind": "update", "answer": ["enabled"], "stale": ["disabled"]}
+      ]
+    },
+    {
+      "facts": [
+        ["2026-03-05", "Billing retries failed charges three times"],
+        ["2026-06-05", "Billing retries failed charges three times."],
+        ["2026-09-05", "billing retries failed charges three times"]
+      ],
+      "questions": [
+        {"q": "how many times does billing retry failed charges", "kind": "repeat", "answer": ["three times"], "stale": []}
+      ]
+    },
+    {
+      "facts": [
+        ["2026-04-01", "The staging API key is stored in Vault"],
+        ["2026-04-02", "The prod API key is stored in AWS Secrets Manager"]
+      ],
+      "questions": [
+        {"q": "where is the staging API key stored", "kind": "distinct", "answer": ["Vault"], "stale": []},
+        {"q": "where is the prod API key stored", "kind": "distinct", "answer": ["AWS Secrets Manager"], "stale": []}
+      ]
+    },
+    {
+      "facts": [
+        ["2026-05-01", "Ticket ENG-4127 is blocked on QA sign-off"],
+        ["2026-05-03", "Ticket ENG-4128 is blocked on the design review"]
+      ],
+      "questions": [
+        {"q": "what is ENG-4127 blocked on", "kind": "distinct", "answer": ["QA sign-off"], "stale": []},
+        {"q": "what is ENG-4128 blocked on", "kind": "distinct", "answer": ["design review"], "stale": []}
+      ]
+    },
+    {
+      "facts": [
+        ["2026-06-01", "Alice owns the billing service"],
+        ["2026-06-02", "Bob owns the search service"]
+      ],
+      "questions": [
+        {"q": "who owns the billing service", "kind": "distinct", "answer": ["Alice"], "stale": []},
+        {"q": "who owns the search service", "kind": "distinct", "answer": ["Bob"], "stale": []}
+      ]
+    },
+    {
+      "facts": [
+        ["2026-07-01", "The outage on 1 March was caused by an expired DNS record"]
+      ],
+      "questions": [
+        {"q": "what caused the outage on 1 March", "kind": "fact", "answer": ["expired DNS record"], "stale": []}
+      ]
+    }
+  ]
+}
