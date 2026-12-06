@@ -135,12 +135,12 @@ def test_search_does_not_embed_stored_memories(tmp_path):
     assert provider.batched == 0
 
 
-def test_vectors_stored_as_scaled_int8(tmp_path):
+def test_vectors_stored_as_unit_float16(tmp_path):
     backend = SQLiteMemoryBackend(str(tmp_path / "m.db"), provider=HashedProvider(dim=64))
     backend.store(MemoryEntry(text="alpha beta gamma"))
     with backend._get_conn() as conn:
         row = conn.execute("SELECT embedding_vec, embedding_json FROM memory_entries").fetchone()
-    assert len(row["embedding_vec"]) == 64 + 4  # float32 scale + one byte per dimension
+    assert len(row["embedding_vec"]) == 64 * 2  # float16: two bytes per dimension
     assert row["embedding_json"] is None
     assert sum(x * x for x in sb._dot_all([row["embedding_vec"]], [1.0] * 64)) > 0
 
@@ -190,7 +190,7 @@ def test_changing_model_dimension_reembeds(tmp_path):
     backend = SQLiteMemoryBackend(path, provider=HashedProvider(dim=32))
     assert backend.backfill_embeddings() == 1
     with backend._get_conn() as conn:
-        assert len(conn.execute("SELECT embedding_vec FROM memory_entries").fetchone()[0]) == 32 + 4
+        assert len(conn.execute("SELECT embedding_vec FROM memory_entries").fetchone()[0]) == 32 * 2
 
 
 def test_filters_apply_to_both_rankings(tmp_path):
@@ -310,17 +310,20 @@ def test_background_embedding_saves_without_waiting_and_fills_in_after(tmp_path)
     assert ids
 
 
-def test_vectors_are_stored_as_int8_and_old_float32_rows_still_score(tmp_path):
+def test_vectors_are_stored_as_float16_and_old_float32_rows_still_score(tmp_path, monkeypatch):
     import numpy as np
 
     from cognicore.memory import sqlite_backend as sb
 
     blob = sb._vec_to_blob([3.0, 4.0, 0.0])
-    assert len(blob) == 3 + 4  # scale + one byte per dimension
+    assert len(blob) == 3 * 2
     query = [0.6, 0.8, 0.0]
     legacy = np.asarray(query, dtype=np.float32).tobytes()
     new, old = sb._dot_all([blob, legacy], query)
-    assert abs(new - 1.0) < 0.01 and abs(old - 1.0) < 1e-6
+    assert abs(new - 1.0) < 1e-3 and abs(old - 1.0) < 1e-6
+    monkeypatch.setattr(sb, "_np", None)  # the same bytes and scores without numpy
+    assert sb._vec_to_blob([3.0, 4.0, 0.0]) == blob
+    assert [round(x, 3) for x in sb._dot_all([blob, legacy], query)] == [round(new, 3), round(old, 3)]
 
 
 def test_background_embedding_never_recreates_a_deleted_database(tmp_path):
