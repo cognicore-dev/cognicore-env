@@ -10,7 +10,7 @@ Start a fix in Claude Code. Open Codex in the same project and it can pick up th
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://pypi.org/project/cognicore-env/)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 
-[Quickstart](#quickstart) · [How it works](#how-it-works) · [Integrations](#integrations) · [Python SDK](#python-sdk) · [Benchmarks](#benchmarks)
+[Quickstart](#quickstart) · [How it works](#how-it-works) · [Documents and images](#documents-and-images) · [Integrations](#integrations) · [Python SDK](#python-sdk) · [Benchmarks](#benchmarks)
 
 ## Quickstart
 
@@ -47,6 +47,24 @@ For Cursor, VS Code, Cline and Windsurf, see [Other MCP clients](#other-mcp-clie
 2. **Resume.** When you reopen the project, the startup hook supplies a brief with a default budget of 700 tokens.
 3. **Recall.** The agent can use `cognicore_recall` to look up details left out of the brief.
 
+### Recall that costs fewer tokens
+
+`cognicore_recall` removes duplicate results and adds neighbouring context only inside a hard token cap: the cost of a plain search for the same `top_k`. Its first results are always the ones a plain search would return, so recall never gets worse to save tokens. On LongMemEval this raised recall by 2.4 points (oracle set) and 1.6 points (S set) while using 19% and 12% fewer tokens.
+
+Pick how much context comes back with the `mode` argument, or set a default with `COGNICORE_RECALL_MODE`:
+
+| Mode | Returns | Use it for |
+| --- | --- | --- |
+| `lean` | Short excerpts, stitched by session, inside a budget | The fewest tokens |
+| `standard` (default) | Full results, deduplicated, with nearby context inside the cap | Everyday use |
+| `rich` | Twice as many results | Hard or broad questions |
+
+`COGNICORE_COMPACT_RECALL=0` returns plain search results.
+
+### File cards: agents stop re-reading files
+
+When Claude Code or Codex reads a project file, the save hook records what the file is for and its outline. The next startup brief lists those files in its leftover budget, so the agent can skip re-reading a file it already learned. A card marks itself as changed when the file is edited. Cards stay in the local database; `COGNICORE_FILE_CARDS=0` turns them off. The `cognicore_file_card` and `cognicore_note_file` tools are in the opt-in `files` group of the local server (`COGNICORE_TOOLSETS`).
+
 Local session memory lives in SQLite under `~/.cognicore/mcp`. Capture uses conversation text and edited file paths, and redacts detected secrets before saving. Open the read-only session viewer with `python -m cognicore.memory.viewer` from a Python environment where CogniCore is installed. [Storage, capture, and configuration](plugins/cognicore/README.md).
 
 ### What CogniCore stores and where it sends it
@@ -57,6 +75,7 @@ Local session memory lives in SQLite under `~/.cognicore/mcp`. Capture uses conv
 | `cognicore login` (optional sync) | The same, plus a copy in your hosted account | The redacted handoff and the project folder's path, to `https://mcp.cognicoree.tech`. Never the transcript. `cognicore logout` stops it. |
 | The hosted connector (`/mcp/stream`) | What you ask it to remember, in your account | Everything sent to the connector goes to `https://mcp.cognicoree.tech`. Sign-in gives it only your GitHub user ID and username, or your Google account ID. |
 | `COGNICORE_AI_COMPRESS=auto` (optional, off by default) | An AI summary added to long handoffs | The handoff, to Anthropic's API, with your own Anthropic credentials |
+| `cognicore_add_document` on the hosted connector | The document's text, split into sections, in your account. Images and scanned pages are read with OCR on the server. | The file, to `https://mcp.cognicoree.tech`. Images go to Anthropic's API only if the server operator turns on vision. |
 | `cognicore history sync enable --consent` (optional) | Your imported ChatGPT archive | A copy of that archive, to your hosted account |
 
 Secrets detected in a handoff are redacted before it's saved or sent. `.cognicore/context.md` is never uploaded; it reaches other people only if you commit and push it. Full details for the hosted service are in [PRIVACY.md](PRIVACY.md).
@@ -75,6 +94,27 @@ cognicore project list
 ```
 
 Run `cognicore project suggestions` to review proposals captured during sessions and `cognicore project accept <id>` to add one to the file.
+
+## Documents and images
+
+Store PDFs, text and Markdown files, images and scanned PDFs in memory. Recall then returns only the sections that answer the question, about 300 tokens each and never crossing a page: 87 to 99% fewer tokens than pasting the whole document.
+
+```bash
+pip install "cognicore-env[docs]"     # PDF support (pypdf)
+cognicore docs add report.pdf notes.md
+cognicore docs list
+cognicore docs remove report.pdf
+```
+
+On the hosted connector, `cognicore_add_document`, `cognicore_list_documents` and `cognicore_remove_document` do the same:
+
+- **ChatGPT:** attach the file in the chat. It is passed to the tool directly.
+- **Claude and other apps:** the tool returns a one-time upload link. It works once, expires after 15 minutes and can only add a document to your account.
+- **Images and scanned PDFs:** the server reads the text with Tesseract OCR. Scans longer than two pages are read in the background.
+
+## Team memory (self-hosted, opt-in)
+
+A self-hosted server can offer shared team memory: teams with owner, editor and viewer roles, single-use invite codes and an audit log. Members share facts with `cognicore_team`, and each member's recall includes the team's facts, labelled with the team and who shared them, within the same `top_k`. People without a team pay no extra tokens. Add `teams` to `COGNICORE_TOOLSETS` to offer it; `mcp.cognicoree.tech` does not. [Team memory](docs/remote-mcp-server.md#team-memory)
 
 ## Import historical conversations
 
@@ -228,6 +268,15 @@ New token counts include background processing. The audit covers three tasks per
 ### LongMemEval retrieval
 
 On the repository’s LongMemEval evaluation, multi-hop retrieval reached **85.2% strict recall with five chunks** versus **78.8%** for the zero-shot baseline. Both reached 95.0% at 20 chunks. [Evaluation setup, results, and reproduction steps](docs/benchmarks.md).
+
+Compact recall on all 1,000 LongMemEval questions, compared with plain search at the same `top_k`:
+
+| Set | Recall | Tokens |
+| --- | ---: | ---: |
+| Oracle | +2.4 points | −19% |
+| S | +1.6 points | −12% |
+
+Reproduce with `benchmarks/longmemeval/compare_recall.py`.
 
 ## Documentation and support
 
