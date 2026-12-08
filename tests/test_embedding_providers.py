@@ -118,7 +118,8 @@ def test_the_server_never_downloads_during_tests(env):
 
 @pytest.mark.parametrize("name", ["onnx", "model2vec"])
 def test_real_light_models_when_installed_and_downloaded(name):
-    pytest.importorskip("onnxruntime" if name == "onnx" else "model2vec_rs")
+    if name == "model2vec":
+        pytest.importorskip("model2vec_rs")  # MiniLM ("onnx") needs only numpy
     try:
         provider = providers.load(name)
     except providers.ModelMissing:
@@ -126,3 +127,118 @@ def test_real_light_models_when_installed_and_downloaded(name):
     a, b, c = provider.embed_batch(["billing retries failed charges", "payment retry policy", "the cat sat"])
     dot = lambda x, y: sum(p * q for p, q in zip(x, y))
     assert len(a) == provider.dimension and dot(a, b) > dot(a, c)
+
+
+# MiniLM without ONNX Runtime: numpy engine, loaded on first use and released when idle.
+
+
+class _FakeEngine:
+    loads = 0
+
+    def __init__(self, folder):
+        type(self).loads += 1
+
+    def __call__(self, texts):
+        import numpy as np
+
+        return np.ones((len(texts), 384), dtype=np.float32) / np.sqrt(384)
+
+
+def _minilm(monkeypatch, idle="0"):
+    from cognicore.memory.providers import onnx
+
+    _FakeEngine.loads = 0
+    monkeypatch.setenv("COGNICORE_MODEL_IDLE_SECONDS", idle)
+    monkeypatch.setattr(onnx, "_present", lambda folder: True)
+    monkeypatch.setattr(onnx, "_engine_class", lambda: _FakeEngine)
+    return onnx.OnnxMiniLMProvider()
+
+
+def test_minilm_loads_its_weights_on_first_use_not_at_startup(monkeypatch):
+    provider = _minilm(monkeypatch)
+    assert provider.dimension == 384 and not provider.loaded and _FakeEngine.loads == 0
+    provider.embed("hello")
+    provider.embed_batch(["a", "", "bc"])
+    assert provider.loaded and _FakeEngine.loads == 1
+
+
+def test_minilm_batch_keeps_input_order_and_empty_texts_are_zero(monkeypatch):
+    vecs = _minilm(monkeypatch).embed_batch(["long text here", "", "x"] * 4)
+    assert len(vecs) == 12 and vecs[1] == [0.0] * 384 and vecs[0] == vecs[2] != vecs[1]
+
+
+def test_minilm_is_released_when_idle_and_loaded_again_on_demand(monkeypatch):
+    import time
+
+    provider = _minilm(monkeypatch, idle="0.05")
+    provider.embed("hello")
+    deadline = time.monotonic() + 5
+    while provider.loaded and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not provider.loaded
+    provider.embed("again")
+    assert provider.loaded and _FakeEngine.loads == 2
+
+
+def test_minilm_engine_prefers_onnxruntime_only_when_installed(monkeypatch):
+    import builtins
+
+    from cognicore.memory.providers import onnx
+
+    real_import = builtins.__import__
+
+    def no_ort(name, *args, **kwargs):
+        if name in ("onnxruntime", "tokenizers"):
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_ort)
+    monkeypatch.delenv("COGNICORE_MINILM_ENGINE", raising=False)
+    assert onnx._engine_class() is onnx._NumpyEngine
+    monkeypatch.setenv("COGNICORE_MINILM_ENGINE", "onnxruntime")
+    with pytest.raises(ImportError):
+        onnx._engine_class()
+
+
+def _downloaded_minilm():
+    from cognicore.memory.providers import onnx
+
+    if not onnx._present(onnx.model_dir()):
+        pytest.skip("MiniLM model not downloaded on this machine")
+    return onnx
+
+
+TOKENIZER_SAMPLES = [
+    "How should credentials and API keys be handled?",
+    "billing retries failed charges three times; see ENG-4127 (v1.26.4) at auth/config.py:42",
+    "Café naïve résumé, Ελληνικά ΣΑΣ, İstanbul, straße, 東京タワー, 한국어, मोक्ष (moksha)",
+    "emoji \U0001f600 1\ufe0f\u20e3 keycap, zero\u200bwidth, odd\ufffe char, tab\tand\r\nnewlines",
+    "literal [SEP] and [MASK] tokens, ﬁ ligature, ½ fraction, “quotes” — dashes…",
+    "x" * 120 + " " + "word " * 300,
+]
+
+
+def test_numpy_tokenizer_matches_the_tokenizers_library():
+    tokenizers = pytest.importorskip("tokenizers")
+    onnx = _downloaded_minilm()
+    from cognicore.memory.providers._minilm import WordPiece
+
+    path = onnx.model_dir() / "tokenizer.json"
+    ref = tokenizers.Tokenizer.from_file(str(path))
+    ref.no_padding()
+    ref.enable_truncation(onnx.MAX_TOKENS)
+    ours = WordPiece(path, onnx.MAX_TOKENS)
+    for text in TOKENIZER_SAMPLES:
+        assert ours.encode(text) == ref.encode(text).ids, text
+
+
+def test_numpy_engine_gives_the_same_vectors_as_onnxruntime(monkeypatch):
+    pytest.importorskip("onnxruntime")
+    pytest.importorskip("tokenizers")
+    import numpy as np
+
+    onnx = _downloaded_minilm()
+    texts = TOKENIZER_SAMPLES + ["payment retry policy", "the cat sat on the mat"]
+    numpy_vecs = np.array(onnx._NumpyEngine(onnx.model_dir())(texts))
+    ort_vecs = np.array(onnx._OrtEngine(onnx.model_dir())(texts))
+    assert (numpy_vecs * ort_vecs).sum(axis=1).min() > 0.9999

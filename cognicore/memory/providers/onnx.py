@@ -1,10 +1,15 @@
-"""MiniLM embeddings on ONNX Runtime, without PyTorch: the default for hybrid search.
+"""MiniLM embeddings without PyTorch: the default for hybrid search.
 
 Runs ``sentence-transformers/all-MiniLM-L6-v2`` (Apache-2.0), the same model as the
-sentence-transformers provider, as the float16 ONNX export published at
-``Xenova/all-MiniLM-L6-v2``: a 43 MB file instead of a PyTorch install. (The 22 MB int8
-export found fewer paraphrased questions on benchmarks/search: 0.786 against 0.929.) Needs only
-``onnxruntime`` and ``tokenizers`` (numpy is already a dependency).
+sentence-transformers provider, from the float16 ONNX export published at
+``Xenova/all-MiniLM-L6-v2`` (43 MB). (The 22 MB int8 export found fewer paraphrased questions
+on benchmarks/search: 0.786 against 0.929.)
+
+Nothing is added to the install: the model runs in numpy (already a dependency, see
+``_minilm``). If ``onnxruntime`` and ``tokenizers`` are installed (``pip install
+"cognicore-env[semantic]"``), they are used instead, about 4x faster at embedding, with the
+same vectors. The weights are loaded on first use and released after IDLE_SECONDS without
+one, so an idle server holds no model memory.
 
 The two files are fetched from a pinned revision and checked against SHA-256 hashes,
 into ``~/.cognicore/models`` (or ``$COGNICORE_DATA_DIR/models``). Loading never
@@ -18,6 +23,8 @@ import hashlib
 import logging
 import os
 import tempfile
+import threading
+import time
 import urllib.request
 from pathlib import Path
 
@@ -34,6 +41,8 @@ FILES = {  # file in the repository -> SHA-256
 }
 MAX_TOKENS = 256  # what MiniLM was trained on; longer text is truncated
 BATCH = 8  # as fast per text as 32, with under half the peak memory on long texts
+DIMENSION = 384
+IDLE_SECONDS = 300.0  # COGNICORE_MODEL_IDLE_SECONDS; 0 keeps the model loaded
 
 
 def models_dir() -> Path:
@@ -81,27 +90,22 @@ def fetch_model(folder: Path | None = None) -> Path:
     return folder
 
 
-class OnnxMiniLMProvider(EmbeddingProvider):
-    """Mean-pooled, unit-length MiniLM embeddings (384 dimensions) on ONNX Runtime."""
+def _idle_seconds() -> float:
+    try:
+        return float(os.environ.get("COGNICORE_MODEL_IDLE_SECONDS", IDLE_SECONDS))
+    except ValueError:
+        return IDLE_SECONDS
 
-    max_tokens = MAX_TOKENS  # longer text is truncated; search ranks such memories by keywords
 
-    def __init__(self, download: bool = False):
-        try:
-            import numpy as np
-            import onnxruntime as ort
-            from tokenizers import Tokenizer
-        except ImportError:
-            raise ImportError("onnxruntime and tokenizers are required: pip install onnxruntime tokenizers")
-        from cognicore.memory.providers import ModelMissing
+class _OrtEngine:
+    """ONNX Runtime and the tokenizers library: the fast path, when both are installed."""
 
-        folder = model_dir()
-        if not _present(folder):
-            if not download:
-                raise ModelMissing("the MiniLM model is not downloaded yet")
-            fetch_model(folder)
+    def __init__(self, folder: Path):
+        import numpy as np
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
         self._np = np
-        self.model_name = MODEL_NAME
         self.tokenizer = Tokenizer.from_file(str(folder / "tokenizer.json"))
         self.tokenizer.enable_truncation(MAX_TOKENS)
         self.tokenizer.enable_padding()
@@ -113,10 +117,8 @@ class OnnxMiniLMProvider(EmbeddingProvider):
         self.session = ort.InferenceSession(str(folder / "model_fp16.onnx"), options,
                                             providers=["CPUExecutionProvider"])
         self._inputs = {i.name for i in self.session.get_inputs()}
-        self._dimension = len(self.embed("test"))
-        logger.info("Initialized OnnxMiniLMProvider (dimension=%d)", self._dimension)
 
-    def _encode(self, texts: list[str]):
+    def __call__(self, texts: list[str]):
         np = self._np
         enc = self.tokenizer.encode_batch(texts)
         ids = np.array([e.ids for e in enc], dtype=np.int64)
@@ -129,16 +131,124 @@ class OnnxMiniLMProvider(EmbeddingProvider):
         norms = np.linalg.norm(pooled, axis=1, keepdims=True)
         return pooled / np.where(norms > 0, norms, 1.0)
 
+
+class _NumpyEngine:
+    """The same model in numpy alone (see ``_minilm``): nothing extra to install."""
+
+    def __init__(self, folder: Path):
+        import numpy as np
+
+        from cognicore.memory.providers import _minilm
+
+        self._np = np
+        self.tokenizer = _minilm.WordPiece(folder / "tokenizer.json", MAX_TOKENS)
+        self.encoder = _minilm.Encoder(_minilm.read_onnx_weights(folder / "model_fp16.onnx"))
+
+    def __call__(self, texts: list[str]):
+        np = self._np
+        rows = [self.tokenizer.encode(text) for text in texts]
+        width = max(len(r) for r in rows)
+        ids = np.zeros((len(rows), width), dtype=np.int64)
+        mask = np.zeros_like(ids)
+        for i, row in enumerate(rows):
+            ids[i, :len(row)] = row
+            mask[i, :len(row)] = 1
+        return self.encoder(ids, mask)
+
+
+def _engine_class():
+    choice = os.environ.get("COGNICORE_MINILM_ENGINE", "auto").strip().lower()
+    if choice != "numpy":
+        try:
+            import onnxruntime  # noqa: F401
+            import tokenizers  # noqa: F401
+            return _OrtEngine
+        except ImportError:
+            if choice == "onnxruntime":
+                raise ImportError("onnxruntime and tokenizers are required: pip install onnxruntime tokenizers")
+    return _NumpyEngine
+
+
+class OnnxMiniLMProvider(EmbeddingProvider):
+    """Mean-pooled, unit-length MiniLM embeddings (384 dimensions), in numpy or on ONNX Runtime."""
+
+    max_tokens = MAX_TOKENS  # longer text is truncated; search ranks such memories by keywords
+
+    def __init__(self, download: bool = False):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            raise ImportError("numpy is required for MiniLM embeddings")
+        from cognicore.memory.providers import ModelMissing
+
+        self._folder = model_dir()
+        if not _present(self._folder):
+            if not download:
+                raise ModelMissing("the MiniLM model is not downloaded yet")
+            fetch_model(self._folder)
+        self.model_name = MODEL_NAME
+        self._engine_type = _engine_class()
+        self._engine = None
+        self._lock = threading.Lock()
+        self._last_used = 0.0
+        self._reaper: threading.Thread | None = None
+        self._dimension = DIMENSION
+        logger.info("Initialized OnnxMiniLMProvider (%s; loaded on first use)", self._engine_type.__name__)
+
+    @property
+    def loaded(self) -> bool:
+        return self._engine is not None
+
+    def _encode(self, texts: list[str]):
+        with self._lock:
+            if self._engine is None:
+                self._engine = self._engine_type(self._folder)
+                self._start_reaper()
+            self._last_used = time.monotonic()
+            try:
+                return self._engine(texts)
+            finally:
+                self._last_used = time.monotonic()
+
+    def _start_reaper(self) -> None:
+        idle = _idle_seconds()
+        if idle <= 0 or (self._reaper is not None and self._reaper.is_alive()):
+            return
+
+        def reap():
+            while True:
+                time.sleep(min(idle, 30.0))
+                with self._lock:
+                    if self._engine is None:
+                        return
+                    if time.monotonic() - self._last_used >= idle:
+                        self._engine = None  # the weights are freed; the next embed loads them again
+                        logger.info("MiniLM model released after %.0f s idle", idle)
+                        return
+
+        self._reaper = threading.Thread(target=reap, name="cognicore-model-idle", daemon=True)
+        self._reaper.start()
+
+    def release(self) -> None:
+        """Free the model weights now (they are loaded again on the next embed)."""
+        with self._lock:
+            self._engine = None
+
     def embed(self, text: str) -> list[float]:
         if not text:
-            return [0.0] * getattr(self, "_dimension", 384)
+            return [0.0] * self._dimension
         return self._encode([text])[0].astype(float).tolist()
 
     def embed_batch(self, texts: list[str]) -> list[list[float]]:
-        out: list[list[float]] = []
-        for start in range(0, len(texts), BATCH):
-            out.extend(self._encode(list(texts[start:start + BATCH])).astype(float).tolist())
-        return out
+        out: list[list[float] | None] = [None] * len(texts)
+        # Texts of similar length are batched together, so short ones are not padded to long ones.
+        order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+        for start in range(0, len(order), BATCH):
+            chunk = order[start:start + BATCH]
+            vectors = self._encode([texts[i] or " " for i in chunk]).astype(float).tolist()
+            for i, vec in zip(chunk, vectors):
+                out[i] = vec if texts[i] else [0.0] * self._dimension
+        return out  # type: ignore[return-value]
 
     @property
     def dimension(self) -> int:
