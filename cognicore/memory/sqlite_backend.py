@@ -10,6 +10,7 @@ import struct
 import threading
 import time
 from collections import Counter, defaultdict
+from itertools import islice
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -67,8 +68,15 @@ _PIECES = re.compile(r"\w+|[^\w\s]")
 
 
 def _fits_window(text: str, window: int) -> bool:
-    """Whether *text* fits the model window (words and punctuation, a close lower bound on word pieces)."""
-    return len(_PIECES.findall(text or "")) <= window
+    """Whether *text* fits the model window (words and punctuation, a close lower bound on word pieces).
+
+    Counting stops one past the window, so a long chat log costs no more than a short note.
+    """
+    if not text or len(text) <= window:  # every piece is at least one character
+        return True
+    if len(text.split(None, window)) > window:  # every space-separated word holds a piece
+        return False
+    return next(islice(_PIECES.finditer(text), window, None), None) is None
 
 
 _SUFFIXES = ("ing", "ed", "es", "s")

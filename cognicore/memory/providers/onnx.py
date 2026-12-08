@@ -33,7 +33,7 @@ FILES = {  # file in the repository -> SHA-256
     "tokenizer.json": "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
 }
 MAX_TOKENS = 256  # what MiniLM was trained on; longer text is truncated
-BATCH = 32
+BATCH = 8  # as fast per text as 32, with under half the peak memory on long texts
 
 
 def models_dir() -> Path:
@@ -107,6 +107,9 @@ class OnnxMiniLMProvider(EmbeddingProvider):
         self.tokenizer.enable_padding()
         options = ort.SessionOptions()
         options.log_severity_level = 3
+        # Without the arena, memory used by a batch is given back: 91 MB held after embedding
+        # long texts instead of 406 MB, at the same speed.
+        options.enable_cpu_mem_arena = False
         self.session = ort.InferenceSession(str(folder / "model_fp16.onnx"), options,
                                             providers=["CPUExecutionProvider"])
         self._inputs = {i.name for i in self.session.get_inputs()}
