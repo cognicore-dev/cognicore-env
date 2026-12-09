@@ -391,3 +391,93 @@ def test_hybrid_keyword_side_matches_other_word_forms():
 
     assert sb._query_terms("where do periodic jobs get scheduled") == ["periodic", "jobs", "schedul"]
     assert [sb._stem(w) for w in ("access", "uses", "bus", "running")] == ["access", "uses", "bus", "runn"]
+
+
+# The in-memory vector cache: served while nothing changes, reloaded as soon as a row does.
+
+
+def _ids(results):
+    return [r.entry.entry_id for r in results]
+
+
+def test_vector_cache_serves_repeat_searches_without_reading_vectors(tmp_path, monkeypatch):
+    sb.clear_vector_cache()
+    backend = SQLiteMemoryBackend(str(tmp_path / "c.db"), provider=ConceptProvider())
+    backend.store_many([MemoryEntry(text=t, category="general") for t in ["the sea was calm", "a red truck", "lunch"]])
+    first = _ids(backend.search("ocean waves", top_k=2))
+    calls = []
+    real = sb._dot_all
+    monkeypatch.setattr(sb, "_dot_all", lambda *a: calls.append(1) or real(*a))
+    assert _ids(backend.search("ocean waves", top_k=2)) == first and not calls  # served from the cache
+
+
+def test_vector_cache_sees_new_archived_and_other_process_changes(tmp_path):
+    sb.clear_vector_cache()
+    path = str(tmp_path / "c.db")
+    backend = SQLiteMemoryBackend(path, provider=ConceptProvider())
+    backend.store(MemoryEntry(text="lunch at noon", category="general"))
+    backend.search("ocean", top_k=3)  # cached without the sea memory
+    other = SQLiteMemoryBackend(path, provider=ConceptProvider())  # another connection, as another process
+    sea = other.store(MemoryEntry(text="the sea was calm", category="general"))
+    assert sea in _ids(backend.search("ocean", top_k=3))
+    other.update(sea, state="archived")
+    assert sea not in _ids(backend.search("ocean", top_k=3))
+
+
+def test_vector_cache_never_serves_a_recreated_database(tmp_path):
+    sb.clear_vector_cache()
+    path = tmp_path / "c.db"
+    backend = SQLiteMemoryBackend(str(path), provider=ConceptProvider())
+    backend.store(MemoryEntry(text="the sea was calm", category="general"))
+    assert backend.search("ocean", top_k=1)
+    import gc
+
+    del backend
+    gc.collect()  # Windows keeps a file open until its connections are collected
+    path.unlink()
+    fresh = SQLiteMemoryBackend(str(path), provider=ConceptProvider())
+    truck = fresh.store(MemoryEntry(text="a red truck", category="general"))
+    assert _ids(fresh.search("ocean vehicle", top_k=3)) == [truck]
+
+
+def test_vector_cache_is_bounded(tmp_path, monkeypatch):
+    sb.clear_vector_cache()
+    monkeypatch.setattr(sb, "VECTOR_CACHE_MB", 0)  # nothing fits: searches read the vectors each time
+    backend = SQLiteMemoryBackend(str(tmp_path / "c.db"), provider=ConceptProvider())
+    backend.store(MemoryEntry(text="the sea was calm", category="general"))
+    assert backend.search("ocean", top_k=1) and not sb._vector_cache
+
+
+def test_text_index_is_only_rewritten_when_text_changes(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    backend = SQLiteMemoryBackend(str(path))
+    with sqlite3.connect(path) as conn:  # a database from before: the trigger fired on any update
+        conn.execute("DROP TRIGGER memory_entries_au")
+        conn.execute("CREATE TRIGGER memory_entries_au AFTER UPDATE ON memory_entries BEGIN "
+                     "INSERT INTO memory_fts(memory_fts, rowid, text) VALUES('delete', old.entry_id, old.text); "
+                     "INSERT INTO memory_fts(rowid, text) VALUES (new.entry_id, new.text); END")
+    SQLiteMemoryBackend(str(path))
+    with sqlite3.connect(path) as conn:
+        sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'memory_entries_au'").fetchone()[0]
+    assert "UPDATE OF text" in sql
+    entry_id = backend.store(MemoryEntry(text="billing retries failed charges", category="general"))
+    backend.update(entry_id, state="archived")
+    backend.update(entry_id, state="active")
+    assert _ids(backend.search("billing retries", top_k=1)) == [entry_id]
+
+
+def test_saving_a_fact_needs_no_model_call(tmp_path):
+    from cognicore.memory.consolidate import remember
+
+    provider = HashedProvider()
+    backend = SQLiteMemoryBackend(str(tmp_path / "s.db"), provider=provider, embed_in_background=True)
+    first, action, _ = remember(backend, MemoryEntry(text="Staging deploys on Fridays", scope=MemoryScope.USER))
+    sb.wait_for_embeddings()
+    provider.single = provider.batched = 0
+    assert remember(backend, MemoryEntry(text="staging deploys on fridays.", scope=MemoryScope.USER))[1] == "duplicate"
+    _, action, old = remember(backend, MemoryEntry(text="Staging deploys on Mondays", scope=MemoryScope.USER))
+    assert (action, old) == ("updated", first)
+    assert provider.single == 0  # the lookup used keywords; the new fact is embedded in the background
+    sb.wait_for_embeddings()

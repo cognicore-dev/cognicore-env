@@ -9,7 +9,7 @@ import sqlite3
 import struct
 import threading
 import time
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from itertools import islice
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -157,6 +157,58 @@ def _dot_all(blobs: List[bytes], query_vec: List[float]) -> List[float]:
     return result
 
 
+# Search scores every stored vector. Reading them out of SQLite each time cost about 60 ms at
+# 6,000 memories, so each database's vectors are kept in memory as one float32 matrix (0.3 ms
+# to score), reloaded when memory_vector_version changes. Bounded: VECTOR_CACHE_MB in all, and a
+# matrix unused for VECTOR_CACHE_IDLE seconds is dropped.
+VECTOR_CACHE_MB = 64
+VECTOR_CACHE_IDLE = 300.0
+_vector_cache: "OrderedDict[tuple, tuple]" = OrderedDict()  # key -> (version, ids, matrix, last used)
+_vector_cache_lock = threading.Lock()
+_vector_reaper: threading.Thread | None = None
+
+
+def _cache_get(key, version):
+    with _vector_cache_lock:
+        hit = _vector_cache.get(key)
+        if hit is None or hit[0] != version:
+            return None
+        _vector_cache[key] = (hit[0], hit[1], hit[2], time.monotonic())
+        _vector_cache.move_to_end(key)
+        return hit[1], hit[2]
+
+
+def _cache_put(key, version, ids, matrix) -> None:
+    global _vector_reaper
+    limit = VECTOR_CACHE_MB * 2**20
+    if matrix.nbytes > limit:
+        return
+    with _vector_cache_lock:
+        _vector_cache[key] = (version, ids, matrix, time.monotonic())
+        _vector_cache.move_to_end(key)
+        while sum(v[2].nbytes for v in _vector_cache.values()) > limit:
+            _vector_cache.popitem(last=False)
+        if _vector_reaper is None or not _vector_reaper.is_alive():
+            _vector_reaper = threading.Thread(target=_reap_vectors, name="cognicore-vector-cache", daemon=True)
+            _vector_reaper.start()
+
+
+def _reap_vectors() -> None:
+    while True:
+        time.sleep(min(VECTOR_CACHE_IDLE, 30.0))
+        with _vector_cache_lock:
+            now = time.monotonic()
+            for key in [k for k, v in _vector_cache.items() if now - v[3] >= VECTOR_CACHE_IDLE]:
+                del _vector_cache[key]
+            if not _vector_cache:
+                return
+
+
+def clear_vector_cache() -> None:
+    with _vector_cache_lock:
+        _vector_cache.clear()
+
+
 # Background embedding: servers save first and embed right after, off the request path.
 _embed_queue: "queue.Queue" = queue.Queue()
 _embed_thread: Optional[threading.Thread] = None
@@ -270,12 +322,34 @@ class SQLiteMemoryBackend(MemoryBackend):
                     INSERT INTO memory_fts(memory_fts, rowid, text) VALUES('delete', old.entry_id, old.text);
                 END;
             """)
-            conn.execute("""
-                CREATE TRIGGER IF NOT EXISTS memory_entries_au AFTER UPDATE ON memory_entries BEGIN
-                    INSERT INTO memory_fts(memory_fts, rowid, text) VALUES('delete', old.entry_id, old.text);
-                    INSERT INTO memory_fts(rowid, text) VALUES (new.entry_id, new.text);
-                END;
-            """)
+            # Only a change of text re-indexes it (not every vector or state written to the row).
+            au = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'memory_entries_au'"
+                              ).fetchone()
+            if au is None or "UPDATE OF text" not in au[0]:
+                conn.execute("DROP TRIGGER IF EXISTS memory_entries_au")
+                conn.execute("""
+                    CREATE TRIGGER memory_entries_au AFTER UPDATE OF text ON memory_entries BEGIN
+                        INSERT INTO memory_fts(memory_fts, rowid, text) VALUES('delete', old.entry_id, old.text);
+                        INSERT INTO memory_fts(rowid, text) VALUES (new.entry_id, new.text);
+                    END;
+                """)
+            self._init_vector_version(conn)
+
+    @staticmethod
+    def _init_vector_version(conn) -> None:
+        """A counter bumped by triggers whenever a row search scores by vector changes, so the
+        in-memory vector cache knows when to reload (from any process writing the file)."""
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_vector_version'"
+                        ).fetchone():
+            return
+        conn.execute("CREATE TABLE IF NOT EXISTS memory_vector_version "
+                     "(id INTEGER PRIMARY KEY CHECK (id = 1), token TEXT NOT NULL, n INTEGER NOT NULL)")
+        conn.execute("INSERT OR IGNORE INTO memory_vector_version VALUES (1, lower(hex(randomblob(8))), 0)")
+        bump = "BEGIN UPDATE memory_vector_version SET n = n + 1 WHERE id = 1; END"
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS memory_vectors_ai AFTER INSERT ON memory_entries {bump}")
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS memory_vectors_ad AFTER DELETE ON memory_entries {bump}")
+        conn.execute("CREATE TRIGGER IF NOT EXISTS memory_vectors_au AFTER UPDATE OF embedding_vec, embedding_json, "
+                     f"state, category, scope, scope_id ON memory_entries {bump}")
 
     def _migrate_schema(self, conn):
         """Auto-add v2 lifecycle columns and session tables to existing databases."""
@@ -714,6 +788,23 @@ class SQLiteMemoryBackend(MemoryBackend):
             if entry_id in rows
         ]
 
+    def search_keywords(self, query: str, top_k: int = 5, category: str | None = None,
+                        scope: MemoryScope | None = None, scope_id: str | None = None) -> list[SearchResult]:
+        """Best keyword (BM25) matches on any query word, without the embedding model.
+
+        For lookups that compare words, such as the save-time check for repeated or updated
+        facts: no model call and no vector scan on the save path.
+        """
+        pool = max(top_k, 1)
+        where, params = self._filter_clause(category, scope, scope_id)
+        with self._get_conn() as conn:
+            keyword = self._keyword_scores(conn, query, pool, where, params, None)
+            ranked = sorted(keyword.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
+            rows = self._rows_by_id(conn, [entry_id for entry_id, _ in ranked])
+        best = ranked[0][1] if ranked and ranked[0][1] > 0 else 1.0
+        return [SearchResult(entry=self._row_to_entry(rows[entry_id]), score=round(score / best, 4), source="keyword")
+                for entry_id, score in ranked if entry_id in rows]
+
     @staticmethod
     def _filter_clause(category: Optional[str], scope: Optional[MemoryScope],
                        scope_id: Optional[str]):
@@ -774,13 +865,26 @@ class SQLiteMemoryBackend(MemoryBackend):
                        metadata_filters: Optional[Dict[str, str]]) -> Dict[int, float]:
         """entry_id -> cosine similarity, for every active memory with a vector.
 
-        Vectors are stored as float32 blobs at save time. Rows saved before that
+        Vectors are stored as float16 blobs at save time. Rows saved before that
         (JSON vectors) are converted here once; rows with no vector, or one from a
         different model, are embedded a batch at a time (BACKFILL_PER_SEARCH) so
         an old database catches up without one slow search. Until then those rows
-        are still found by the keyword ranking.
+        are still found by the keyword ranking. Once every row has a vector, the
+        vectors are served from the in-memory cache until a row changes.
         """
         dim = len(query_vec)
+        key = version = None
+        if _np is not None and not metadata_filters:
+            try:
+                version = tuple(conn.execute("SELECT token, n FROM memory_vector_version WHERE id = 1").fetchone())
+            except (sqlite3.Error, TypeError):
+                version = None
+            if version is not None:
+                key = (str(self.db_path.resolve()), where, tuple(params), dim)
+                cached = _cache_get(key, version)
+                if cached is not None:
+                    ids_arr, matrix = cached
+                    return dict(zip(ids_arr.tolist(), (matrix @ _np.asarray(query_vec, dtype=_np.float32)).tolist()))
         sql = (
             "SELECT m.entry_id, m.embedding_vec, "
             "CASE WHEN m.embedding_vec IS NULL THEN m.embedding_json END AS legacy_json"
@@ -806,6 +910,18 @@ class SQLiteMemoryBackend(MemoryBackend):
                 continue
             ids.append(row["entry_id"])
             blobs.append(blob)
+
+        if key is not None and not converted and not missing:
+            # Every row has a current vector: keep them as one matrix for the next searches.
+            matrix = _np.zeros((len(blobs), dim), dtype=_np.float32)
+            for width, dtype in ((2, _np.float16), (4, _np.float32)):
+                rows = [i for i, b in enumerate(blobs) if len(b) == dim * width]
+                if rows:
+                    matrix[rows] = _np.frombuffer(b"".join(blobs[i] for i in rows), dtype=dtype).reshape(len(rows), dim)
+            _cache_put(key, version, _np.asarray(ids, dtype=_np.int64), matrix)
+            if not ids:
+                return {}
+            return dict(zip(ids, (matrix @ _np.asarray(query_vec, dtype=_np.float32)).tolist()))
 
         if converted:
             conn.executemany("UPDATE memory_entries SET embedding_vec = ? WHERE entry_id = ?", converted)

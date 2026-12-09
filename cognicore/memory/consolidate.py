@@ -120,7 +120,9 @@ def remember(backend, entry: MemoryEntry) -> tuple[str, str, str | None]:
     """
     if enabled() and (entry.text or "").strip():
         try:
-            candidates = backend.search(entry.text, top_k=CANDIDATES, scope=entry.scope)
+            # Repeats and updates share almost every word, so keywords find them; no model call.
+            find = getattr(backend, "search_keywords", None) or backend.search
+            candidates = find(entry.text, top_k=CANDIDATES, scope=entry.scope)
         except Exception:  # noqa: BLE001 - a failed lookup must never stop a save
             candidates = []
         for result in candidates:
