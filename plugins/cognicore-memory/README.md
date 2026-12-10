@@ -3,10 +3,10 @@
 > Give Claude a memory that survives across conversations.
 
 Claude forgets everything when a conversation ends. CogniCore Memory connects Claude to the hosted
-CogniCore server declared by this plugin, so you can save decisions, preferences, bug fixes, session
-handoffs and documents, and recall them in a later conversation. Data goes only to that server, and
-only when you ask for something to be saved or for something that needs your saved memories. For
-details, see the privacy policy linked in this plugin's listing.
+CogniCore server, run by the CogniCore team on Microsoft Azure, so you can save decisions,
+preferences, bug fixes, session handoffs and documents, and recall them in a later conversation. Data
+goes only to that server, and only when you ask for something to be saved or for something that needs
+your saved memories. For details, see the privacy policy linked in this plugin's listing.
 
 | Without CogniCore | With CogniCore |
 |---|---|
@@ -22,6 +22,8 @@ Add CogniCore Memory from the Claude plugin directory.
 
 The first time a CogniCore tool runs, your browser opens to sign in with **GitHub or Google**.
 The two are separate accounts: memories saved while signed in with one are not visible from the other.
+You sign in on GitHub's or Google's own page; the sign-in goes only to that server, and the plugin
+stores no passwords.
 
 ---
 
@@ -92,8 +94,8 @@ language queries such as "auth bug fix" or "my preferred stack" work well.
 
 ## Where Your Memories Live
 
-Memories are stored on the hosted CogniCore server declared by this plugin, in a database
-of your own, separate from every other user's. The server runs on Microsoft Azure.
+Memories are stored on the hosted CogniCore server, run by the CogniCore team on Microsoft Azure, in a
+database of your own, separate from every other user's.
 The server stores only what a tool call passes it: memories you save, session handoffs and documents
 you add. Databases are backed up nightly and each backup is deleted after 30 days (the storage
 provider may keep it up to 7 more days); server logs are kept for up to 14 days. Sarvam AI is used
@@ -109,7 +111,7 @@ local plugin, not sessions saved through this plugin.
 
 The server is open source in this repository.
 
-This plugin connects only to the hosted CogniCore server declared by this plugin.
+This plugin connects only to the hosted CogniCore server, run by the CogniCore team on Microsoft Azure.
 
 The separate `cognicore` plugin handles automatic saving and resuming in Claude Code and Codex.
 
