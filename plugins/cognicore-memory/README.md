@@ -115,16 +115,15 @@ sessions saved through this plugin.
 
 ## Self-Hosting
 
-The hosted server is the same code as this repository.
+The hosted server is the same open-source code as this repository, so you can run your own.
 [docs/remote-mcp-server.md](https://github.com/cognicore-dev/cognicore-env/blob/main/docs/remote-mcp-server.md)
-covers deploying it with Docker Compose. Once it runs, point `url` in this plugin's `.mcp.json` at
-your own server.
+covers deploying it.
 
-For memory with no server at all, `pip install cognicore-env` and run the local stdio MCP server —
-see the [README](https://github.com/cognicore-dev/cognicore-env#mcp-server).
+This plugin connects only to `https://mcp.cognicoree.tech/mcp/stream`. If you host your own server,
+you add it yourself in your Claude settings by typing its whole address; it offers the same 10 tools
+listed above.
 
-For automatic saving and resuming in Claude Code and Codex, see the local
-[`cognicore` plugin](https://github.com/cognicore-dev/cognicore-env/tree/main/plugins/cognicore).
+The separate `cognicore` plugin handles automatic saving and resuming in Claude Code and Codex.
 
 ## License
 
