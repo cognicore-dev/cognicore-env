@@ -64,8 +64,7 @@ your documents, and remove one. In Claude, adding a document returns a single-us
 15 minutes, where you upload the file from your browser.
 
 Nothing you store is shared with other users. Experience, Figma, ElevenLabs and team tools exist in
-the code but are not offered by the hosted server; a self-hosted server can turn them on with
-`COGNICORE_TOOLSETS`.
+the open-source code but are not offered by the hosted server.
 
 ---
 
@@ -115,16 +114,13 @@ sessions saved through this plugin.
 
 ## Self-Hosting
 
-The hosted server is the same code as this repository.
+The hosted server is the same open-source code as this repository, so you can run your own.
 [docs/remote-mcp-server.md](https://github.com/cognicore-dev/cognicore-env/blob/main/docs/remote-mcp-server.md)
-covers deploying it with Docker Compose. Once it runs, point `url` in this plugin's `.mcp.json` at
-your own server.
+covers deploying it.
 
-For memory with no server at all, `pip install cognicore-env` and run the local stdio MCP server —
-see the [README](https://github.com/cognicore-dev/cognicore-env#mcp-server).
+This plugin connects only to `https://mcp.cognicoree.tech/mcp/stream`.
 
-For automatic saving and resuming in Claude Code and Codex, see the local
-[`cognicore` plugin](https://github.com/cognicore-dev/cognicore-env/tree/main/plugins/cognicore).
+The separate `cognicore` plugin handles automatic saving and resuming in Claude Code and Codex.
 
 ## License
 
