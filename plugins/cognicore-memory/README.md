@@ -23,7 +23,7 @@ Add CogniCore Memory from the Claude plugin directory.
 The first time a CogniCore tool runs, your browser opens to sign in with **GitHub or Google**.
 The two are separate accounts: memories saved while signed in with one are not visible from the other.
 You sign in on GitHub's or Google's own page; the sign-in goes only to that server, and the plugin
-stores no credentials.
+stores no passwords.
 
 ---
 
