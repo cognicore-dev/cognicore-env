@@ -4,7 +4,10 @@
 
 Claude forgets everything when a conversation ends. CogniCore Memory connects Claude to the hosted
 CogniCore server, so you can save decisions, preferences, bug fixes, session handoffs and documents,
-and recall them in a later conversation.
+and recall them in a later conversation. Data goes only to the CogniCore server at
+`https://mcp.cognicoree.tech`, and only when you ask for something to be saved or for something that
+needs your saved memories. See the
+[privacy policy](https://github.com/cognicore-dev/cognicore-env/blob/main/PRIVACY.md).
 
 | Without CogniCore | With CogniCore |
 |---|---|
