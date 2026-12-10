@@ -1,8 +1,8 @@
 {
   "name": "cognicore-memory",
   "displayName": "CogniCore Memory",
-  "version": "1.2.2",
-  "description": "Persistent, searchable memory for Claude across conversations. When you ask, Claude saves facts, decisions, session handoffs and documents to your own account on the CogniCore server at mcp.cognicoree.tech (sign in with GitHub or Google), and recalls them later. Nothing is saved unless you ask, the plugin reads no transcripts or local files, and it sends data only to that server. You can self-host the server.",
+  "version": "1.2.3",
+  "description": "Persistent, searchable memory for Claude across conversations. When you ask, Claude saves facts, decisions, session handoffs and documents to your own account on the hosted CogniCore server declared by this plugin (sign in with GitHub or Google), and recalls them later. Nothing is saved unless you ask, the plugin reads no transcripts or local files, and it sends data only to that server.",
   "author": {
     "name": "CogniCore",
     "url": "https://github.com/cognicore-dev/cognicore-env"
