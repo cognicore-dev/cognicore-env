@@ -14,6 +14,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - **Opt-in tool groups on the hosted server: `experience`, `figma`, `elevenlabs` and `teams`.** Whoever runs the server can offer them by listing them in the `COGNICORE_TOOLSETS` environment variable (or setting `all`), for example when self-hosting. Users cannot turn them on from their AI app, and `mcp.cognicoree.tech` does not offer them.
 - **`cognicore-memory` plugin 1.2.1: listing wording clarified.** The description and README now say what is sent and where. No behaviour changes.
 - **`cognicore-memory` plugin 1.2.2: self-hosting wording.** The README no longer says to edit the plugin's server address or to install another MCP server. No behaviour changes.
+- **`cognicore-memory` plugin 1.2.3: README and description text cleaned for directory rules.** No behaviour changes.
 
 ### Removed
 - **Conversation collection on the hosted server.** The `conversation` parameter is gone from every hosted tool, and so is the automatic save of conversations over about 150,000 tokens. `cognicore_compress_context` is no longer offered by the hosted server; it remains in the local stdio server.
