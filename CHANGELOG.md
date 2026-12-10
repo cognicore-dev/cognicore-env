@@ -16,6 +16,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - **`cognicore-memory` plugin 1.2.2: self-hosting wording.** The README no longer says to edit the plugin's server address or to install another MCP server. No behaviour changes.
 - **`cognicore-memory` plugin 1.2.3: README and description text cleaned for directory rules.** No behaviour changes.
 - **`cognicore-memory` plugin 1.2.4:** Listing text names the hosted server and where sign-in goes, in words.
+- **`cognicore-memory` plugin 1.2.5:** homepage points to the CogniCore website. No behaviour changes.
 
 ### Removed
 - **Conversation collection on the hosted server.** The `conversation` parameter is gone from every hosted tool, and so is the automatic save of conversations over about 150,000 tokens. `cognicore_compress_context` is no longer offered by the hosted server; it remains in the local stdio server.
