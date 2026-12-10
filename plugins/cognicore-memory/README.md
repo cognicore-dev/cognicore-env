@@ -16,9 +16,9 @@ details, see the privacy policy linked in this plugin's listing.
 
 ---
 
-## Install
+## Getting started
 
-Install CogniCore Memory from the Claude plugin directory.
+Add CogniCore Memory from the Claude plugin directory.
 
 The first time a CogniCore tool runs, your browser opens to sign in with **GitHub or Google**.
 The two are separate accounts: memories saved while signed in with one are not visible from the other.
@@ -107,8 +107,7 @@ local plugin, not sessions saved through this plugin.
 
 ## Self-Hosting
 
-The server is open source in this repository; see the
-[server deployment guide](../../docs/remote-mcp-server.md).
+The server is open source in this repository.
 
 This plugin connects only to the hosted CogniCore server declared by this plugin.
 
