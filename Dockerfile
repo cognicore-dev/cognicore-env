@@ -7,7 +7,7 @@
 # image lacks are copied into the server image, under /opt/tesseract, with a wrapper that
 # points Tesseract (and only Tesseract) at them. Build with --build-arg WITH_OCR=0 to leave
 # it out: images are then refused with a message, or described by a vision model if enabled.
-FROM python:3.11-slim@sha256:673719e071ecf27434fd2635bbd8d00f49f4fdd81f243143438a42ced8bedf60 AS ocr
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS ocr
 ARG WITH_OCR=1
 RUN mkdir -p /opt/tesseract && if [ "$WITH_OCR" = "1" ]; then \
         ls /usr/lib/x86_64-linux-gnu > /tmp/base-libs \
@@ -26,7 +26,7 @@ RUN mkdir -p /opt/tesseract && if [ "$WITH_OCR" = "1" ]; then \
     fi
 
 # Stage 2: the server.
-FROM python:3.11-slim@sha256:673719e071ecf27434fd2635bbd8d00f49f4fdd81f243143438a42ced8bedf60
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 WORKDIR /app
 
