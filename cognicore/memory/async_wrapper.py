@@ -20,11 +20,21 @@ class AsyncMemoryBackend:
         return await asyncio.to_thread(self.backend.store, entry)
 
     async def search(self, query: str, top_k: int = 5,
-                     category: Optional[str] = None,
-                     scope: Optional[MemoryScope] = None,
-                     scope_id: Optional[str] = None) -> List[SearchResult]:
+                     category: str | None = None,
+                     scope: MemoryScope | None = None,
+                     scope_id: str | None = None,
+                     question_timestamp: float | None = None,
+                     metadata_filters: dict[str, str] | None = None) -> list[SearchResult]:
+        """MemoryBackend.search in a worker thread, with the same arguments ("as of"
+        question_timestamp and metadata_filters included). Those two are passed on only when
+        given, so backends whose search does not take them work as before."""
+        extra = {}
+        if question_timestamp is not None:
+            extra["question_timestamp"] = question_timestamp
+        if metadata_filters is not None:
+            extra["metadata_filters"] = metadata_filters
         return await asyncio.to_thread(
-            self.backend.search, query, top_k, category, scope, scope_id
+            self.backend.search, query, top_k, category, scope, scope_id, **extra
         )
 
     async def get_by_category(self, category: str, top_k: int = 5,
