@@ -481,3 +481,77 @@ def test_saving_a_fact_needs_no_model_call(tmp_path):
     assert (action, old) == ("updated", first)
     assert provider.single == 0  # the lookup used keywords; the new fact is embedded in the background
     sb.wait_for_embeddings()
+
+
+def test_similarity_top_matches_heapq_including_ties():
+    import heapq
+    import random
+
+    np = pytest.importorskip("numpy")
+    rng = random.Random(3)
+    for trial in range(200):
+        n = rng.randint(1, 120)
+        ids = sorted(rng.sample(range(1, 10_000), n)) if trial % 2 else rng.sample(range(1, 10_000), n)
+        scores = np.array([rng.choice([0.1, 0.5, 0.5, 0.9, rng.random()]) for _ in range(n)], dtype=np.float32)
+        sim = sb._Similarity(np.array(ids, dtype=np.int64), scores)
+        as_dict = dict(zip(ids, scores.tolist()))
+        for k in (0, 1, 5, 50, n, n + 3):
+            assert set(sim.top(k)) == set(heapq.nlargest(k, as_dict, key=as_dict.__getitem__)), (trial, k)
+        for entry_id in ids[:10] + [0, 10_001]:
+            assert sim.get(entry_id, -1.0) == as_dict.get(entry_id, -1.0)
+        wanted = set(rng.sample(ids, min(n, 30))) | {0, 10_001}
+        assert sim.subset(wanted) == {i: as_dict[i] for i in wanted if i in as_dict}
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_bulk_save_is_embedded_in_chunks_and_every_row_gets_a_vector(tmp_path, monkeypatch, background):
+    provider = HashedProvider()
+    calls = []
+    real = provider.embed_batch
+    monkeypatch.setattr(provider, "embed_batch", lambda texts: calls.append(len(texts)) or real(texts))
+    monkeypatch.setattr(sb, "EMBED_CHUNK", 7)
+    backend = SQLiteMemoryBackend(str(tmp_path / "m.db"), provider=provider, publish_events=False,
+                                  embed_in_background=background)
+    backend.store_many([MemoryEntry(text=f"note number {i} about topic {i % 5}") for i in range(30)])
+    sb.wait_for_embeddings()
+    assert calls and max(calls) <= 7 and sum(calls) == 30
+    with backend._get_conn() as conn:
+        missing = conn.execute("SELECT COUNT(*) FROM memory_entries WHERE embedding_vec IS NULL").fetchone()[0]
+    assert missing == 0
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_bulk_save_batches_texts_by_length_and_each_row_keeps_its_own_vector(tmp_path, monkeypatch, background):
+    provider = HashedProvider()
+    batches = []
+    real = provider.embed_batch
+    monkeypatch.setattr(provider, "embed_batch", lambda texts: batches.append(texts) or real(texts))
+    monkeypatch.setattr(sb, "EMBED_CHUNK", 4)
+    texts = [("word " * (n % 7 + 1)) + f"note {n}" for n in range(23)]  # lengths out of order
+    backend = SQLiteMemoryBackend(str(tmp_path / "m.db"), provider=provider, publish_events=False,
+                                  embed_in_background=background)
+    ids = backend.store_many([MemoryEntry(text=t) for t in texts])
+    sb.wait_for_embeddings()
+    lengths = [len(t) for batch in batches for t in batch]
+    assert lengths == sorted(lengths) and max(len(b) for b in batches) <= 4
+    with backend._get_conn() as conn:
+        stored = dict(conn.execute("SELECT entry_id, embedding_vec FROM memory_entries").fetchall())
+    for entry_id, text in zip(ids, texts):
+        assert stored[int(entry_id)] == sb._vec_to_blob(real([text])[0])
+
+
+def test_background_embedding_waits_for_a_burst_of_saves_and_writes_them_together(tmp_path, monkeypatch):
+    provider = HashedProvider()
+    calls = []
+    real = provider.embed_batch
+    monkeypatch.setattr(provider, "embed_batch", lambda texts: calls.append(len(texts)) or real(texts))
+    monkeypatch.setattr(sb, "EMBED_QUIET", 0.5)  # generous, so a slow test machine still counts as one burst
+    backend = SQLiteMemoryBackend(str(tmp_path / "m.db"), provider=provider, publish_events=False,
+                                  embed_in_background=True)
+    sb.wait_for_embeddings()
+    for i in range(10):
+        backend.store(MemoryEntry(text=f"burst note {i}"))
+    sb.wait_for_embeddings()
+    assert sum(calls) == 10 and len(calls) <= 2
+    with backend._get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM memory_entries WHERE embedding_vec IS NULL").fetchone()[0] == 0

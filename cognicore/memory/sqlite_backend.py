@@ -8,6 +8,7 @@ import re
 import sqlite3
 import struct
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from collections import Counter, OrderedDict, defaultdict
 from itertools import islice
@@ -35,6 +36,10 @@ KEYWORD_WEIGHT = 0.15
 CANDIDATE_POOL = 50
 # Old rows without a vector embedded during a search, at most this many per search.
 BACKFILL_PER_SEARCH = 64
+# Texts embedded per call when saving or indexing many. One model batch at a time: larger calls
+# held every padded batch's activations and Python-float vectors (12 KB a text) until written,
+# which raised RAM in use by 15-30 MB without making indexing faster.
+EMBED_CHUNK = 8
 # Words the hybrid keyword ranking ignores. Questions are full of them ("what did
 # we decide about the ..."), and matching on them ranks unrelated memories high
 # enough to push out what the vector ranking found. Keyword-only search keeps them.
@@ -120,6 +125,16 @@ AS_OF_MIN_POOL = 200
 # and are still read.
 
 
+def _length_chunks(texts: list[str]) -> list[list[int]]:
+    """Positions of ``texts`` in EMBED_CHUNK groups of similar length, shortest first.
+
+    Grouping before chunking keeps each model batch evenly sized: chunks cut in save order mix short
+    and long texts, and every short one is padded to the longest in its batch.
+    """
+    order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+    return [order[start:start + EMBED_CHUNK] for start in range(0, len(order), EMBED_CHUNK)]
+
+
 def _vec_to_blob(vec) -> bytes:
     """The stored form of an embedding: unit length, float16."""
     if _np is not None:
@@ -168,6 +183,87 @@ _vector_cache_lock = threading.Lock()
 _vector_reaper: threading.Thread | None = None
 
 
+class _Similarity:
+    """Cosine similarity of every memory with a vector, kept as numpy arrays.
+
+    Search reads it two ways: the best few (``top``) and the score of a given memory (``get``).
+    Building a dict of all of them and taking the best with heapq cost about 5 ms a search at
+    6,000 memories; this picks the same memories (ties go to the earlier row, as heapq did) and
+    makes Python floats only for those asked for.
+    """
+
+    def __init__(self, ids, scores):
+        self.ids = ids  # int64, in row order
+        self.scores = scores  # float32
+        self._sorted: bool | None = None
+        self._where: dict[int, int] | None = None  # id -> row, only if ids are out of order
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def top(self, n: int) -> list[int]:
+        scores = self.scores
+        if n >= len(scores):
+            return self.ids.tolist()
+        if n <= 0:
+            return []
+        kth = _np.partition(scores, len(scores) - n)[len(scores) - n]  # the n-th best score
+        above = _np.flatnonzero(scores > kth)
+        ties = _np.flatnonzero(scores == kth)[:n - len(above)]
+        return self.ids[_np.concatenate([above, ties])].tolist()
+
+    def get(self, entry_id: int, default: float = 0.0) -> float:
+        ids = self.ids
+        if self._sorted is None:
+            self._sorted = bool(len(ids) < 2 or (ids[1:] > ids[:-1]).all())
+        if self._sorted:  # rows come in id order: binary search, no dict
+            at = int(_np.searchsorted(ids, entry_id))
+            return float(self.scores[at]) if at < len(ids) and ids[at] == entry_id else default
+        if self._where is None:
+            self._where = dict(zip(ids.tolist(), range(len(ids))))
+        at = self._where.get(entry_id)
+        return default if at is None else float(self.scores[at])
+
+    def subset(self, entry_ids) -> dict[int, float]:
+        """entry_id -> score for the given ids that have a vector, in one numpy step (looking
+        200 candidates up one by one cost 1.5 ms a search)."""
+        wanted = _np.fromiter(entry_ids, dtype=_np.int64)
+        if not len(wanted) or not len(self.ids):
+            return {}
+        if self._sorted is None:
+            self._sorted = bool(len(self.ids) < 2 or (self.ids[1:] > self.ids[:-1]).all())
+        if not self._sorted:
+            return {i: s for i in wanted.tolist() if (s := self.get(i, None)) is not None}
+        at = _np.minimum(_np.searchsorted(self.ids, wanted), len(self.ids) - 1)
+        found = self.ids[at] == wanted
+        return dict(zip(wanted[found].tolist(), self.scores[at[found]].tolist()))
+
+
+def _similar_subset(similarity, entry_ids) -> dict[int, float]:
+    if isinstance(similarity, _Similarity):
+        return similarity.subset(entry_ids)
+    return {i: similarity[i] for i in entry_ids if i in similarity}
+
+
+_query_executor: ThreadPoolExecutor | None = None
+_query_executor_lock = threading.Lock()
+
+
+def _query_pool() -> ThreadPoolExecutor:
+    """Threads that embed questions while the searching thread ranks by keywords."""
+    global _query_executor
+    with _query_executor_lock:
+        if _query_executor is None:
+            _query_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cognicore-question")
+        return _query_executor
+
+
+def _top_similar(similarity, n: int) -> list[int]:
+    if isinstance(similarity, _Similarity):
+        return similarity.top(n)
+    return heapq.nlargest(n, similarity, key=similarity.__getitem__)
+
+
 def _cache_get(key, version):
     with _vector_cache_lock:
         hit = _vector_cache.get(key)
@@ -211,22 +307,39 @@ def clear_vector_cache() -> None:
 
 # Background embedding: servers save first and embed right after, off the request path.
 _embed_queue: "queue.Queue" = queue.Queue()
-_embed_thread: Optional[threading.Thread] = None
+_embed_thread: threading.Thread | None = None
 _embed_lock = threading.Lock()
+# Saves that come in a burst are embedded together once EMBED_QUIET seconds pass without a new
+# one (EMBED_MAX_WAIT at most). Writing each vector as its save came in made a save wait for that
+# write about one time in four, a 15-30 ms wait on Windows.
+EMBED_QUIET = 0.05
+EMBED_MAX_WAIT = 1.0
 
 
 def _embed_worker() -> None:
     while True:
-        backend, ids = _embed_queue.get()
+        items = [_embed_queue.get()]
+        deadline = time.monotonic() + EMBED_MAX_WAIT
+        while time.monotonic() < deadline:
+            try:
+                items.append(_embed_queue.get(timeout=EMBED_QUIET))
+            except queue.Empty:
+                break
         try:
-            if not backend.db_path.exists():  # deleted meanwhile: never recreate it
-                continue
-            with backend._get_conn() as conn:
-                backend._embed_rows(conn, ids)
-        except Exception as e:  # noqa: BLE001 - the next search embeds whatever is missing
-            logger.warning(f"Background embedding failed: {e}")
+            grouped: dict[int, tuple] = {}
+            for backend, ids in items:
+                grouped.setdefault(id(backend), (backend, []))[1].extend(ids)
+            for backend, ids in grouped.values():
+                try:
+                    if not backend.db_path.exists():  # deleted meanwhile: never recreate it
+                        continue
+                    with backend._get_conn() as conn:
+                        backend._embed_rows(conn, ids)
+                except Exception as e:  # noqa: BLE001 - the next search embeds whatever is missing
+                    logger.warning(f"Background embedding failed: {e}")
         finally:
-            _embed_queue.task_done()
+            for _ in items:
+                _embed_queue.task_done()
 
 
 def _embed_later(backend, ids: List[int]) -> None:
@@ -259,6 +372,16 @@ class SQLiteMemoryBackend(MemoryBackend):
         self.embed_in_background = embed_in_background
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
+
+    def _resolved_path(self) -> str:
+        """The database's absolute path (the vector cache key), resolved once: resolving asks the
+        file system each time. A relative path is resolved again if the working folder changes."""
+        where = None if self.db_path.is_absolute() else os.getcwd()
+        memo = getattr(self, "_resolved", None)
+        if memo is None or memo[0] != self.db_path or memo[1] != where:
+            memo = (self.db_path, where, str(self.db_path.resolve()))
+            self._resolved = memo
+        return memo[2]
 
     def _get_conn(self):
         conn = sqlite3.connect(self.db_path)
@@ -514,8 +637,11 @@ class SQLiteMemoryBackend(MemoryBackend):
             return []
         embeddings: List[Optional[bytes]] = [None] * len(entries)
         if self.provider and not self.embed_in_background:
-            vecs = self.provider.embed_batch([e.text or e.action for e in entries])
-            embeddings = [_vec_to_blob(v) for v in vecs]
+            texts = [e.text or e.action for e in entries]
+            for chunk in _length_chunks(texts):
+                vecs = self.provider.embed_batch([texts[i] for i in chunk])
+                for i, vec in zip(chunk, vecs):
+                    embeddings[i] = _vec_to_blob(vec)
 
         with self._get_conn() as conn:
             ids = [self._insert(conn, e, emb) for e, emb in zip(entries, embeddings)]
@@ -579,6 +705,16 @@ class SQLiteMemoryBackend(MemoryBackend):
         entry.entry_id = entry_id
         return entry_id
 
+    def _query_vector(self, query: str) -> list[float] | None:
+        """The unit-length vector of a question, or None if it cannot be embedded."""
+        try:
+            vec = self.provider.embed(query)
+        except Exception as e:
+            logger.warning(f"Failed to embed query: {e}")
+            return None
+        norm = sum(x * x for x in vec) ** 0.5
+        return [x / norm for x in vec] if norm > 0 else (vec or None)
+
     def search(self, query: str, top_k: int = 5,
                category: Optional[str] = None,
                scope: Optional[MemoryScope] = None,
@@ -592,26 +728,19 @@ class SQLiteMemoryBackend(MemoryBackend):
                                scope=scope, scope_id=scope_id, metadata_filters=metadata_filters)
             return [r for r in pool if not r.entry.timestamp or r.entry.timestamp <= question_timestamp][:top_k]
 
-        # If we have an embedding provider, we use it for semantic search + BM25 score
-        query_vec = None
+        # If we have an embedding provider, we use it for semantic search + BM25 score. The
+        # question is embedded in a worker thread while this one runs the keyword ranking.
         if self.provider and query.strip():
-            try:
-                query_vec = self.provider.embed(query)
-                norm = sum(x*x for x in query_vec) ** 0.5
-                if norm > 0:
-                    query_vec = [x/norm for x in query_vec]
-            except Exception as e:
-                logger.warning(f"Failed to embed query: {e}")
-                query_vec = None
-
-        if query_vec:
+            pending = _query_pool().submit(self._query_vector, query)
             with self._get_conn() as conn:
                 final_results = self._hybrid_search(
-                    conn, query, query_vec, top_k, category, scope, scope_id, metadata_filters
+                    conn, query, pending.result, top_k, category, scope, scope_id, metadata_filters
                 )
-            if self.publish_events:
-                event_bus.publish("on_search", query=query, top_k=top_k, results=final_results)
-            return final_results
+            if final_results is not None:
+                if self.publish_events:
+                    event_bus.publish("on_search", query=query, top_k=top_k, results=final_results)
+                return final_results
+            # the question could not be embedded: keyword search below
 
         with self._get_conn() as conn:
             # Lexical / BM25 mode: FTS5 prefix search with full-corpus BM25 fallback
@@ -709,10 +838,10 @@ class SQLiteMemoryBackend(MemoryBackend):
     # Hybrid search (used when an embedding provider is configured)
     # ------------------------------------------------------------------
 
-    def _hybrid_search(self, conn, query: str, query_vec: List[float], top_k: int,
-                       category: Optional[str], scope: Optional[MemoryScope],
-                       scope_id: Optional[str],
-                       metadata_filters: Optional[Dict[str, str]]) -> List[SearchResult]:
+    def _hybrid_search(self, conn, query: str, query_vec, top_k: int,
+                       category: str | None, scope: MemoryScope | None,
+                       scope_id: str | None,
+                       metadata_filters: dict[str, str] | None) -> list[SearchResult] | None:
         """Blend vector similarity and keyword (BM25) relevance over every active memory.
 
         score = VECTOR_WEIGHT * cosine + KEYWORD_WEIGHT * BM25 / best BM25, the
@@ -724,14 +853,23 @@ class SQLiteMemoryBackend(MemoryBackend):
         "ENG-4127" or "port 9000") and some memories contain all of them
         verbatim, those memories score 0.5 + score / 2 and the rest score / 2, so
         exact lookups stay on top while scores keep the result order and 0..1.
+
+        query_vec is the question's vector, or a function that returns it (or None when it
+        could not be embedded, and then so does this): the keyword ranking runs first, while
+        the question is still being embedded.
         """
         pool = max(CANDIDATE_POOL, top_k * 10)
         where, params = self._filter_clause(category, scope, scope_id)
         keyword = self._keyword_scores(conn, query, pool, where, params, metadata_filters)
+        if callable(query_vec):
+            query_vec = query_vec()
+        if not query_vec:
+            return None
         similarity = self._vector_scores(conn, query_vec, where, params, metadata_filters)
 
         candidates = set(keyword)
-        candidates.update(heapq.nlargest(pool, similarity, key=similarity.__getitem__))
+        candidates.update(_top_similar(similarity, pool))
+        similarity = _similar_subset(similarity, candidates)  # only the candidates are scored below
         best_keyword = max(keyword.values(), default=0.0) or 1.0
         # A memory longer than the model window is ranked by keywords alone (its vector saw only
         # the start), unless nothing matches the keywords. On LongMemEval, whose memories are
@@ -880,11 +1018,11 @@ class SQLiteMemoryBackend(MemoryBackend):
             except (sqlite3.Error, TypeError):
                 version = None
             if version is not None:
-                key = (str(self.db_path.resolve()), where, tuple(params), dim)
+                key = (self._resolved_path(), where, tuple(params), dim)
                 cached = _cache_get(key, version)
                 if cached is not None:
                     ids_arr, matrix = cached
-                    return dict(zip(ids_arr.tolist(), (matrix @ _np.asarray(query_vec, dtype=_np.float32)).tolist()))
+                    return _Similarity(ids_arr, matrix @ _np.asarray(query_vec, dtype=_np.float32))
         sql = (
             "SELECT m.entry_id, m.embedding_vec, "
             "CASE WHEN m.embedding_vec IS NULL THEN m.embedding_json END AS legacy_json"
@@ -918,10 +1056,11 @@ class SQLiteMemoryBackend(MemoryBackend):
                 rows = [i for i, b in enumerate(blobs) if len(b) == dim * width]
                 if rows:
                     matrix[rows] = _np.frombuffer(b"".join(blobs[i] for i in rows), dtype=dtype).reshape(len(rows), dim)
-            _cache_put(key, version, _np.asarray(ids, dtype=_np.int64), matrix)
+            ids_arr = _np.asarray(ids, dtype=_np.int64)
+            _cache_put(key, version, ids_arr, matrix)
             if not ids:
                 return {}
-            return dict(zip(ids, (matrix @ _np.asarray(query_vec, dtype=_np.float32)).tolist()))
+            return _Similarity(ids_arr, matrix @ _np.asarray(query_vec, dtype=_np.float32))
 
         if converted:
             conn.executemany("UPDATE memory_entries SET embedding_vec = ? WHERE entry_id = ?", converted)
@@ -941,14 +1080,19 @@ class SQLiteMemoryBackend(MemoryBackend):
         todo = [(entry_id, texts[entry_id]) for entry_id in entry_ids if texts.get(entry_id)]
         if not todo:
             return []
-        try:
-            vecs = self.provider.embed_batch([text for _, text in todo])
-        except Exception as e:
-            logger.warning(f"Embedding backfill failed: {e}")
-            return []
-        pairs = [(entry_id, _vec_to_blob(vec)) for (entry_id, _), vec in zip(todo, vecs)]
-        conn.executemany("UPDATE memory_entries SET embedding_vec = ? WHERE entry_id = ?",
-                         [(blob, entry_id) for entry_id, blob in pairs])
+        pairs: list[tuple] = []
+        for positions in _length_chunks([text for _, text in todo]):
+            chunk = [todo[i] for i in positions]
+            try:
+                vecs = self.provider.embed_batch([text for _, text in chunk])
+            except Exception as e:  # noqa: BLE001 - any provider failure; the next search embeds the rest
+                logger.warning(f"Embedding backfill failed: {e}")
+                break  # what was embedded is kept
+            done = [(entry_id, _vec_to_blob(vec)) for (entry_id, _), vec in zip(chunk, vecs)]
+            conn.executemany("UPDATE memory_entries SET embedding_vec = ? WHERE entry_id = ?",
+                             [(blob, entry_id) for entry_id, blob in done])
+            conn.commit()  # before embedding the next chunk: saves never wait behind the model
+            pairs.extend(done)
         return pairs
 
     def backfill_embeddings(self, batch_size: int = 256) -> int:
