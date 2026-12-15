@@ -215,21 +215,231 @@ TOKENIZER_SAMPLES = [
     "emoji \U0001f600 1\ufe0f\u20e3 keycap, zero\u200bwidth, odd\ufffe char, tab\tand\r\nnewlines",
     "literal [SEP] and [MASK] tokens, ﬁ ligature, ½ fraction, “quotes” — dashes…",
     "x" * 120 + " " + "word " * 300,
+    "form\x0cfeed next\x85line é ́accent 中文 [SEP]x a b " * 40,
 ]
 
 
-def test_numpy_tokenizer_matches_the_tokenizers_library():
+@pytest.mark.parametrize("chunk", [None, 1, 7])
+def test_numpy_tokenizer_matches_the_tokenizers_library(monkeypatch, chunk):
+    """Also with text normalized a few characters at a time (chunk), as long text is."""
     tokenizers = pytest.importorskip("tokenizers")
     onnx = _downloaded_minilm()
-    from cognicore.memory.providers._minilm import WordPiece
+    from cognicore.memory.providers import _minilm
 
+    if chunk:
+        monkeypatch.setattr(_minilm, "CHUNK_CHARS", chunk)
     path = onnx.model_dir() / "tokenizer.json"
     ref = tokenizers.Tokenizer.from_file(str(path))
     ref.no_padding()
     ref.enable_truncation(onnx.MAX_TOKENS)
-    ours = WordPiece(path, onnx.MAX_TOKENS)
+    ours = _minilm.WordPiece(path, onnx.MAX_TOKENS)
     for text in TOKENIZER_SAMPLES:
         assert ours.encode(text) == ref.encode(text).ids, text
+
+
+def test_numpy_engine_keeps_the_word_table_in_the_model_file():
+    import numpy as np
+
+    onnx = _downloaded_minilm()
+    from cognicore.memory.providers import _minilm
+
+    weights = _minilm.read_onnx_weights(onnx.model_dir() / "model_fp16.onnx")
+    assert isinstance(weights[_minilm.WORD_TABLE], np.memmap)
+    assert weights[_minilm.WORD_TABLE].shape == (30522, 384)
+    assert not any(isinstance(v, np.memmap) for k, v in weights.items() if k != _minilm.WORD_TABLE)
+
+
+def test_prepared_weights_are_mapped_back_and_ignored_once_stale_or_damaged(tmp_path):
+    import gc
+
+    import numpy as np
+
+    from cognicore.memory.providers import _minilm
+
+    model = tmp_path / "model.onnx"
+    model.write_bytes(b"model v1")
+    rng = np.random.default_rng(0)
+    arrays = {"m": rng.standard_normal((3, 4)).astype(np.float32), "col": rng.standard_normal(5).astype(np.float32)[:, None]}
+    assert _minilm.write_prepared(model, arrays)
+    got = _minilm.read_prepared(model)
+    assert list(got) == list(arrays)
+    for name, array in arrays.items():
+        assert isinstance(got[name], np.memmap) and got[name].shape == array.shape
+        assert np.array_equal(got[name], array)
+    del got, name
+    gc.collect()  # unmapped, so the file can be changed on Windows
+
+    model.write_bytes(b"model v2, another size")  # the model changed: the arrays are stale
+    assert _minilm.read_prepared(model) is None
+    assert _minilm.write_prepared(model, arrays)
+    path = _minilm.prepared_path(model)
+    path.write_bytes(path.read_bytes()[:-8])  # cut short
+    assert _minilm.read_prepared(model) is None
+    path.write_bytes(b"\xff" * 64)
+    assert _minilm.read_prepared(model) is None
+
+
+def test_prepared_weights_not_written_where_the_folder_is_read_only(tmp_path, monkeypatch):
+    import tempfile
+
+    import numpy as np
+
+    from cognicore.memory.providers import _minilm
+
+    model = tmp_path / "model.onnx"
+    model.write_bytes(b"model")
+
+    def refuse(*args, **kwargs):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(tempfile, "mkstemp", refuse)
+    assert not _minilm.write_prepared(model, {"m": np.ones((2, 2), np.float32)})
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["model.onnx"]
+
+
+def test_numpy_engine_maps_its_weights_and_gives_the_same_vectors(tmp_path, monkeypatch):
+    import gc
+    import shutil
+
+    import numpy as np
+
+    onnx = _downloaded_minilm()
+    from cognicore.memory.providers import _minilm
+
+    model = tmp_path / "model_fp16.onnx"
+    shutil.copy2(onnx.model_dir() / "model_fp16.onnx", model)
+    ids = np.array([[101, 7592, 2088, 2003, 1037, 3231, 102, 0], [101, 2054, 2106, 2057, 5630, 102, 0, 0]])
+    mask = (ids != 0).astype(np.int64)
+    in_memory = _minilm.Encoder(_minilm.read_onnx_weights(model))(ids, mask)
+
+    first = _minilm.load_encoder(model)  # writes the prepared file, then maps it
+    assert _minilm.prepared_path(model).is_file()
+    again = _minilm.load_encoder(model)  # maps it without reading the weights again
+    for encoder in (first, again):
+        assert all(isinstance(array, np.memmap) for layer in encoder.layers for array in layer)
+        assert np.array_equal(encoder(ids, mask), in_memory)
+    del first, again, encoder
+    gc.collect()
+
+    monkeypatch.setattr(_minilm, "write_prepared", lambda *a: False)
+    _minilm.prepared_path(model).unlink()
+    held = _minilm.load_encoder(model)  # cannot write: held in memory, same vectors
+    assert not any(isinstance(array, np.memmap) for layer in held.layers for array in layer)
+    assert np.array_equal(held(ids, mask), in_memory)
+
+
+def test_blas_threads_are_lowered_for_the_call_and_restored(monkeypatch):
+    import threading
+
+    from cognicore.memory.providers import _minilm
+
+    state = {"n": 12}
+    monkeypatch.setattr(_minilm, "_blas_api", (lambda: state["n"], lambda n: state.update(n=n)))
+    with _minilm.blas_threads(2):
+        assert state["n"] == 2
+        with _minilm.blas_threads(2):  # a second caller, as from another thread
+            assert state["n"] == 2
+        assert state["n"] == 2  # still lowered while the first runs
+    assert state["n"] == 12
+    with _minilm.blas_threads(0):  # 0 leaves it alone
+        assert state["n"] == 12
+    seen = []
+    barrier = threading.Barrier(4)
+
+    def call():
+        with _minilm.blas_threads(2):
+            barrier.wait()
+            seen.append(state["n"])
+
+    workers = [threading.Thread(target=call) for _ in range(4)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    assert seen == [2] * 4 and state["n"] == 12
+
+
+def test_blas_threads_does_nothing_without_openblas(monkeypatch):
+    from cognicore.memory.providers import _minilm
+
+    monkeypatch.setattr(_minilm, "_blas_api", None)
+    with _minilm.blas_threads(2):
+        pass
+
+
+def test_blas_threads_restored_when_callers_ask_for_different_counts(monkeypatch):
+    from cognicore.memory.providers import _minilm
+
+    state = {"n": 3}
+    monkeypatch.setattr(_minilm, "_blas_api", (lambda: state["n"], lambda n: state.update(n=n)))
+    with _minilm.blas_threads(2):  # a batch lowers 3 to 2
+        assert state["n"] == 2
+        with _minilm.blas_threads(4):  # a question arrives meanwhile and leaves last
+            assert state["n"] == 2
+    assert state["n"] == 3
+
+
+def test_minilm_reuses_the_vector_of_a_repeated_text(monkeypatch):
+    from cognicore.memory.providers import onnx
+
+    provider = _minilm(monkeypatch)
+    calls = []
+    real = provider._encode
+    monkeypatch.setattr(provider, "_encode", lambda texts: calls.append(texts) or real(texts))
+    first = provider.embed("payment retry policy")
+    assert provider.embed("payment retry policy") == first and len(calls) == 1
+    provider.release()  # the weights go; the 1.5 KB vector stays, so no model is needed
+    assert provider.embed("payment retry policy") == first and len(calls) == 1
+    assert not provider.loaded
+    for i in range(onnx.RECENT + 5):
+        provider.embed(f"text {i}")
+    assert len(provider._recent) == onnx.RECENT
+
+
+def test_minilm_question_does_not_wait_for_a_running_batch(monkeypatch):
+    import threading
+    import time
+
+    import numpy as np
+
+    started, finish = threading.Event(), threading.Event()
+
+    class SlowBatches(_FakeEngine):
+        def __call__(self, texts):
+            if len(texts) > 1:
+                started.set()
+                finish.wait(5)
+            return np.ones((len(texts), 384), dtype=np.float32) / np.sqrt(384)
+
+    from cognicore.memory.providers import onnx
+
+    monkeypatch.setenv("COGNICORE_MODEL_IDLE_SECONDS", "0")
+    monkeypatch.setattr(onnx, "_present", lambda folder: True)
+    monkeypatch.setattr(onnx, "_engine_class", lambda: SlowBatches)
+    provider = onnx.OnnxMiniLMProvider()
+    worker = threading.Thread(target=provider.embed_batch, args=(["a long note", "another note"],))
+    worker.start()
+    assert started.wait(5)
+    t = time.monotonic()
+    provider.embed("a question")
+    waited = time.monotonic() - t
+    finish.set()
+    worker.join()
+    assert waited < 1.0
+
+
+def test_numpy_engine_splits_batches_without_changing_vectors(monkeypatch):
+    import numpy as np
+
+    onnx = _downloaded_minilm()
+    from cognicore.memory.providers import _minilm
+
+    texts = TOKENIZER_SAMPLES + ["payment retry policy", "the cat sat on the mat"]
+    engine = onnx._NumpyEngine(onnx.model_dir())
+    whole = np.array(engine(texts))
+    monkeypatch.setattr(_minilm, "BATCH_ROWS", 1)  # one text per encoder call
+    split = np.array(engine(texts))
+    assert split.shape == whole.shape and (split * whole).sum(axis=1).min() > 0.99999
 
 
 def test_numpy_engine_gives_the_same_vectors_as_onnxruntime(monkeypatch):

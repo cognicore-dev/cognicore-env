@@ -9,7 +9,10 @@ Nothing is added to the install: the model runs in numpy (already a dependency, 
 ``_minilm``). If ``onnxruntime`` and ``tokenizers`` are installed (``pip install
 "cognicore-env[semantic]"``), they are used instead, about 4x faster at embedding, with the
 same vectors. The weights are loaded on first use and released after IDLE_SECONDS without
-one, so an idle server holds no model memory.
+one, so a server between searches holds no model memory. In numpy they are converted once into
+a file beside the model (``*.encoder-f32-v1.bin``, 43 MB) and mapped from it: about 0.05 s to
+load, and file pages the system can reclaim and share between processes rather than private
+memory.
 
 The two files are fetched from a pinned revision and checked against SHA-256 hashes,
 into ``~/.cognicore/models`` (or ``$COGNICORE_DATA_DIR/models``). Loading never
@@ -26,6 +29,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from collections import OrderedDict
 from pathlib import Path
 
 from cognicore.memory.base import EmbeddingProvider
@@ -42,7 +46,10 @@ FILES = {  # file in the repository -> SHA-256
 MAX_TOKENS = 256  # what MiniLM was trained on; longer text is truncated
 BATCH = 8  # as fast per text as 32, with under half the peak memory on long texts
 DIMENSION = 384
-IDLE_SECONDS = 300.0  # COGNICORE_MODEL_IDLE_SECONDS; 0 keeps the model loaded
+# COGNICORE_MODEL_IDLE_SECONDS; 0 keeps the model loaded. Loading again takes 0.05 s in numpy
+# (mapped weights) and 0.15 s in ONNX Runtime (76 MB), so the model is not kept through long pauses.
+IDLE_SECONDS = 60.0
+RECENT = 256  # single texts whose vectors are kept (1.5 KB each): a repeated question skips the model
 
 
 def models_dir() -> Path:
@@ -114,6 +121,9 @@ class _OrtEngine:
         # Without the arena, memory used by a batch is given back: 91 MB held after embedding
         # long texts instead of 406 MB, at the same speed.
         options.enable_cpu_mem_arena = False
+        # Worker threads otherwise spin waiting for the next run: 0.56 s of CPU in the second
+        # after each search, with none of it faster (4.1 ms a question either way).
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
         self.session = ort.InferenceSession(str(folder / "model_fp16.onnx"), options,
                                             providers=["CPUExecutionProvider"])
         self._inputs = {i.name for i in self.session.get_inputs()}
@@ -141,19 +151,32 @@ class _NumpyEngine:
         from cognicore.memory.providers import _minilm
 
         self._np = np
+        self._minilm = _minilm
         self.tokenizer = _minilm.WordPiece(folder / "tokenizer.json", MAX_TOKENS)
-        self.encoder = _minilm.Encoder(_minilm.read_onnx_weights(folder / "model_fp16.onnx"))
+        self.encoder = _minilm.load_encoder(folder / "model_fp16.onnx")
 
     def __call__(self, texts: list[str]):
         np = self._np
+        minilm = self._minilm
         rows = [self.tokenizer.encode(text) for text in texts]
-        width = max(len(r) for r in rows)
-        ids = np.zeros((len(rows), width), dtype=np.int64)
-        mask = np.zeros_like(ids)
-        for i, row in enumerate(rows):
-            ids[i, :len(row)] = row
-            mask[i, :len(row)] = 1
-        return self.encoder(ids, mask)
+        out = []
+        start = 0
+        with minilm.blas_threads(minilm.encoder_threads()):
+            while start < len(rows):
+                # At most minilm.BATCH_ROWS padded tokens at a time: 2 full-length texts instead of
+                # 8 cut peak memory by 35 MB and ran no slower.
+                end, width = start + 1, len(rows[start])
+                while end < len(rows) and (end - start + 1) * max(width, len(rows[end])) <= minilm.BATCH_ROWS:
+                    width = max(width, len(rows[end]))
+                    end += 1
+                ids = np.zeros((end - start, width), dtype=np.int64)
+                mask = np.zeros_like(ids)
+                for i, row in enumerate(rows[start:end]):
+                    ids[i, :len(row)] = row
+                    mask[i, :len(row)] = 1
+                out.append(self.encoder(ids, mask))
+                start = end
+        return out[0] if len(out) == 1 else np.concatenate(out)
 
 
 def _engine_class():
@@ -190,8 +213,11 @@ class OnnxMiniLMProvider(EmbeddingProvider):
         self._engine_type = _engine_class()
         self._engine = None
         self._lock = threading.Lock()
+        self._active = 0  # embeds running now; the model is not released under them
         self._last_used = 0.0
         self._reaper: threading.Thread | None = None
+        self._recent: OrderedDict[str, object] = OrderedDict()  # text -> float32 vector
+        self._recent_lock = threading.Lock()
         self._dimension = DIMENSION
         logger.info("Initialized OnnxMiniLMProvider (%s; loaded on first use)", self._engine_type.__name__)
 
@@ -200,14 +226,20 @@ class OnnxMiniLMProvider(EmbeddingProvider):
         return self._engine is not None
 
     def _encode(self, texts: list[str]):
+        # The lock covers loading only. Both engines can run several calls at once, so a search
+        # does not wait for a background batch to finish (up to a second for long texts).
         with self._lock:
             if self._engine is None:
                 self._engine = self._engine_type(self._folder)
                 self._start_reaper()
+            engine = self._engine
+            self._active += 1
             self._last_used = time.monotonic()
-            try:
-                return self._engine(texts)
-            finally:
+        try:
+            return engine(texts)
+        finally:
+            with self._lock:
+                self._active -= 1
                 self._last_used = time.monotonic()
 
     def _start_reaper(self) -> None:
@@ -221,7 +253,7 @@ class OnnxMiniLMProvider(EmbeddingProvider):
                 with self._lock:
                     if self._engine is None:
                         return
-                    if time.monotonic() - self._last_used >= idle:
+                    if not self._active and time.monotonic() - self._last_used >= idle:
                         self._engine = None  # the weights are freed; the next embed loads them again
                         logger.info("MiniLM model released after %.0f s idle", idle)
                         return
@@ -230,14 +262,25 @@ class OnnxMiniLMProvider(EmbeddingProvider):
         self._reaper.start()
 
     def release(self) -> None:
-        """Free the model weights now (they are loaded again on the next embed)."""
+        """Free the model weights now (they are loaded again on the next embed). Vectors of
+        recent texts are kept (RECENT of them, 400 KB): a repeated question needs no model."""
         with self._lock:
             self._engine = None
 
     def embed(self, text: str) -> list[float]:
         if not text:
             return [0.0] * self._dimension
-        return self._encode([text])[0].astype(float).tolist()
+        with self._recent_lock:
+            vector = self._recent.get(text)
+            if vector is not None:
+                self._recent.move_to_end(text)
+        if vector is None:
+            vector = self._encode([text])[0]
+            with self._recent_lock:
+                self._recent[text] = vector
+                if len(self._recent) > RECENT:
+                    self._recent.popitem(last=False)
+        return vector.astype(float).tolist()
 
     def embed_batch(self, texts: list[str]) -> list[list[float]]:
         out: list[list[float] | None] = [None] * len(texts)
