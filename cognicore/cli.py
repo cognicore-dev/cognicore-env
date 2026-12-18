@@ -343,6 +343,17 @@ def cmd_doctor(args):
     except Exception:
         print(f"\n  Environments: could not list")
 
+    # Codex hooks written before the Windows fix never ran there; rewrite them in place.
+    try:
+        from cognicore.agent_setup import codex_home, outdated_codex_hooks, repair_codex_hooks
+        if (codex_home() / "hooks.json").exists():
+            outdated = outdated_codex_hooks()
+            print(f"\n  Codex hooks: {'outdated, repairing' if outdated else 'ok'}")
+            if outdated:
+                print("    " + repair_codex_hooks().replace("\n", "\n    "))
+    except Exception as e:  # doctor reports, it never fails
+        print(f"\n  Codex hooks: could not check ({e})")
+
     # Tests
     import glob
     test_files = glob.glob("tests/test_*.py")
