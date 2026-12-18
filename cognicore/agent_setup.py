@@ -50,7 +50,9 @@ def _codex_hooks(python: str) -> Dict[str, list]:
     """
     def handler(args: str, **extra) -> dict:
         command = f'"{python}" {_HOOK_MARK} {args} --agent codex'
-        return {"type": "command", "command": command, "commandWindows": command, **extra}
+        # On Windows Codex runs commandWindows with PowerShell, which reads a quoted path as a string,
+        # not a program: without the call operator it stops at a parse error and the hook never runs.
+        return {"type": "command", "command": command, "commandWindows": f"& {command}", **extra}
 
     return {
         "SessionStart": [{"hooks": [handler("session-start", timeout=30, statusMessage="Loading CogniCore memory")]}],
@@ -98,9 +100,38 @@ def setup_codex_hooks(home: Optional[str] = None, remove: bool = False, python: 
             "three CogniCore hooks (once; again only if they change).")
 
 
+def _our_handlers(home: Optional[str]) -> list:
+    target = codex_home(home) / "hooks.json"
+    try:
+        doc = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
+    except (json.JSONDecodeError, OSError):
+        return []
+    return [h for groups in (doc.get("hooks") or {}).values() if isinstance(groups, list)
+            for g in groups if isinstance(g, dict) and _is_ours(g)
+            for h in g.get("hooks", []) if isinstance(h, dict) and _HOOK_MARK in str(h.get("command", ""))]
+
+
+def outdated_codex_hooks(home: Optional[str] = None) -> int:
+    """How many of CogniCore's Codex hooks have a Windows command PowerShell can't run (setup before 2026-12)."""
+    return sum(1 for h in _our_handlers(home) if not str(h.get("commandWindows", "")).startswith("& "))
+
+
+def repair_codex_hooks(home: Optional[str] = None) -> str:
+    """Rewrite CogniCore's Codex hooks in the current form, with the Python they already use. Other hooks are kept."""
+    if not outdated_codex_hooks(home):
+        return ""
+    match = re.match(r'"([^"]+)"', str(_our_handlers(home)[0].get("command", "")))
+    setup_codex_hooks(home, python=match.group(1) if match else None)
+    return (f"Repaired CogniCore's Codex hooks in {codex_home(home) / 'hooks.json'}: on Windows they never ran.\n"
+            "Codex sees changed hooks as untrusted: open Codex, run /hooks, and trust the three CogniCore hooks.")
+
+
 def setup_codex(home: Optional[str] = None, remove: bool = False, hooks: bool = True) -> str:
     """Set up (or remove) CogniCore for Codex: hooks plus the AGENTS.md fallback rule."""
+    outdated = 0 if remove else outdated_codex_hooks(home)
     lines = [setup_codex_hooks(home, remove=remove)] if hooks or remove else []
+    if hooks and outdated:
+        lines.append(f"Replaced {outdated} CogniCore hook(s) whose Windows command never ran; trust them again in /hooks.")
     lines.append(_setup_agents_md(home, remove))
     return "\n".join(lines)
 
