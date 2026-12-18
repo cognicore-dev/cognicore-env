@@ -318,3 +318,45 @@ def test_mcp_stdio_session_handoff_survives_a_new_server_process(tmp_path):
     for value in ("AUTH-1423", "PyJWT 2.8.0", "tests/test_auth.py", "by claude-code"):
         assert value in brief
     assert "OS mismatch" in brief and "sk-test-FAKE" not in brief
+
+
+def test_mcp_save_is_filed_under_the_project_so_a_new_session_resumes_it(monkeypatch, tmp_path):
+    """Codex -> Claude Code: Codex saves through this tool; Claude Code's session-start hook must find it."""
+    import io
+    import json
+
+    from cognicore import hooks
+    from cognicore.memory.context_preservation import project_key
+
+    project = tmp_path / "weather-app"
+    project.mkdir()
+    mem = tmp_path / "mem"
+    _reset_mcp_state(monkeypatch, mem)
+    monkeypatch.chdir(project)  # agents start the server in the folder they work in
+    server = mcp_server.create_mcp_server()
+    handoff = {"goal": "Cache forecasts per station WX-5521", "open_tasks": ["expire cached forecasts"]}
+    asyncio.run(_call(server, "cognicore_save_session", {"handoff_json": json.dumps(handoff), "agent": "codex"}))
+
+    import sqlite3
+    with sqlite3.connect(mem / "mcp_memories.db") as conn:
+        assert conn.execute("SELECT project FROM sessions").fetchall() == [(project_key(str(project)),)]
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"cwd": str(project), "source": "startup"})))
+    out = io.StringIO()
+    monkeypatch.setattr("sys.stdout", out)
+    assert hooks.main(["session-start"]) == 0
+    brief = json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"]
+    assert "WX-5521" in brief and "by codex" in brief
+
+
+def test_mcp_save_project_comes_from_cwd_and_never_from_home(monkeypatch, tmp_path):
+    elsewhere = tmp_path / "other-repo"
+    elsewhere.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    assert mcp_server._session_project() == ""  # a server started in the home folder (desktop app): no project
+    assert mcp_server._session_project(str(elsewhere)) == str(elsewhere.resolve())  # the cwd argument wins
+    assert mcp_server._session_project(str(tmp_path / "missing")) == ""
+    monkeypatch.chdir(elsewhere)
+    assert mcp_server._session_project() == str(elsewhere.resolve())
