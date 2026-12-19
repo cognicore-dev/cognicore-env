@@ -1,3 +1,4 @@
+import bisect
 import heapq
 import json
 import logging
@@ -8,14 +9,14 @@ import re
 import sqlite3
 import struct
 import threading
-from concurrent.futures import ThreadPoolExecutor
 import time
 from collections import Counter, OrderedDict, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from cognicore.memory.base import MemoryBackend, MemoryEntry, MemoryState, SearchResult, MemoryScope, EmbeddingProvider
+from cognicore.memory.base import EmbeddingProvider, MemoryBackend, MemoryEntry, MemoryScope, MemoryState, SearchResult
 from cognicore.memory.events import event_bus
 
 logger = logging.getLogger(__name__)
@@ -111,7 +112,14 @@ def _coverage(terms: list[str], text: str) -> float:
     if not terms:
         return 1.0
     words = set(re.findall(r"\w+", (text or "").lower()))
-    hits = sum(1 for t in terms if any(w.startswith(t) or (len(w) > 2 and t.startswith(w)) for w in words))
+    ordered = sorted(words)
+    hits = 0
+    for t in terms:
+        # A word that starts with t (the first word sorted at or after t does, if any does), or a
+        # word of 3+ letters that t starts with.
+        at = bisect.bisect_left(ordered, t)
+        if (at < len(ordered) and ordered[at].startswith(t)) or any(t[:k] in words for k in range(3, len(t))):
+            hits += 1
     return hits / len(terms)
 
 
@@ -172,13 +180,55 @@ def _dot_all(blobs: List[bytes], query_vec: List[float]) -> List[float]:
     return result
 
 
+def _sorted_matrix(ids: list[int], blobs: list[bytes], dim: int) -> tuple:
+    """(int64 ids ascending, float32 matrix with a row per id) from stored float16/float32 vectors."""
+    matrix = _np.zeros((len(blobs), dim), dtype=_np.float32)
+    for width, dtype in ((2, _np.float16), (4, _np.float32)):
+        rows = [i for i, b in enumerate(blobs) if len(b) == dim * width]
+        if rows:
+            matrix[rows] = _np.frombuffer(b"".join(blobs[i] for i in rows), dtype=dtype).reshape(len(rows), dim)
+    ids_arr = _np.asarray(ids, dtype=_np.int64)
+    if len(ids_arr) > 1 and not (ids_arr[1:] > ids_arr[:-1]).all():
+        order = _np.argsort(ids_arr, kind="stable")
+        ids_arr, matrix = ids_arr[order], matrix[order]
+    return ids_arr, matrix
+
+
+def _merge_rows(ids, matrix, changed: list[int], new_ids, new_matrix) -> tuple:
+    """The cached (ids, matrix) with the *changed* rows replaced by (new_ids, new_matrix): rows not
+    in new_ids are dropped (deleted, archived, filtered out). Arrays are never changed in place, as
+    other searches may be reading them; nothing is copied when no vector changed (as when a search
+    re-reads a vector it just wrote), and new rows at the end cost one copy."""
+    changed_arr = _np.asarray(changed, dtype=_np.int64)
+    cached = _np.isin(new_ids, ids)
+    at = _np.searchsorted(ids, new_ids[cached])
+    differs = not (matrix[at] == new_matrix[cached]).all()
+    dropped = _np.isin(ids, _np.setdiff1d(changed_arr, new_ids)).any()
+    if not differs and not dropped:
+        add_ids, add_matrix = new_ids[~cached], new_matrix[~cached]
+        if not len(add_ids):
+            return ids, matrix
+        if not len(ids) or add_ids[0] > ids[-1]:
+            return _np.concatenate([ids, add_ids]), _np.concatenate([matrix, add_matrix])
+    keep = ~_np.isin(ids, changed_arr)  # every changed row is dropped, and the current ones added back
+    all_ids = _np.concatenate([ids[keep], new_ids])
+    order = _np.argsort(all_ids, kind="stable")
+    return all_ids[order], _np.concatenate([matrix[keep], new_matrix])[order]
+
+
 # Search scores every stored vector. Reading them out of SQLite each time cost about 60 ms at
 # 6,000 memories, so each database's vectors are kept in memory as one float32 matrix (0.3 ms
 # to score), reloaded when memory_vector_version changes. Bounded: VECTOR_CACHE_MB in all, and a
 # matrix unused for VECTOR_CACHE_IDLE seconds is dropped.
 VECTOR_CACHE_MB = 64
 VECTOR_CACHE_IDLE = 300.0
-_vector_cache: "OrderedDict[tuple, tuple]" = OrderedDict()  # key -> (version, ids, matrix, last used)
+# After a save, a cached matrix is brought up to date by re-reading only the rows that changed
+# (memory_vector_changes); reloading every vector after each save made the next search take
+# 50-70 ms at 6,000 memories. The log keeps the last VECTOR_CHANGES_KEPT changes; a matrix further
+# behind, or more than VECTOR_PATCH_MAX changes behind, is reloaded whole.
+VECTOR_CHANGES_KEPT = 4096
+VECTOR_PATCH_MAX = 512
+_vector_cache: "OrderedDict[tuple, tuple]" = OrderedDict()  # key -> (version, seq, ids, matrix, last used)
 _vector_cache_lock = threading.Lock()
 _vector_reaper: threading.Thread | None = None
 
@@ -264,25 +314,26 @@ def _top_similar(similarity, n: int) -> list[int]:
     return heapq.nlargest(n, similarity, key=similarity.__getitem__)
 
 
-def _cache_get(key, version):
+def _cache_get(key):
+    """(version, seq, ids, matrix) cached for *key*, whatever its version, or None."""
     with _vector_cache_lock:
         hit = _vector_cache.get(key)
-        if hit is None or hit[0] != version:
+        if hit is None:
             return None
-        _vector_cache[key] = (hit[0], hit[1], hit[2], time.monotonic())
+        _vector_cache[key] = (*hit[:4], time.monotonic())
         _vector_cache.move_to_end(key)
-        return hit[1], hit[2]
+        return hit[:4]
 
 
-def _cache_put(key, version, ids, matrix) -> None:
+def _cache_put(key, version, seq, ids, matrix) -> None:
     global _vector_reaper
     limit = VECTOR_CACHE_MB * 2**20
     if matrix.nbytes > limit:
         return
     with _vector_cache_lock:
-        _vector_cache[key] = (version, ids, matrix, time.monotonic())
+        _vector_cache[key] = (version, seq, ids, matrix, time.monotonic())
         _vector_cache.move_to_end(key)
-        while sum(v[2].nbytes for v in _vector_cache.values()) > limit:
+        while sum(v[3].nbytes for v in _vector_cache.values()) > limit:
             _vector_cache.popitem(last=False)
         if _vector_reaper is None or not _vector_reaper.is_alive():
             _vector_reaper = threading.Thread(target=_reap_vectors, name="cognicore-vector-cache", daemon=True)
@@ -294,7 +345,7 @@ def _reap_vectors() -> None:
         time.sleep(min(VECTOR_CACHE_IDLE, 30.0))
         with _vector_cache_lock:
             now = time.monotonic()
-            for key in [k for k, v in _vector_cache.items() if now - v[3] >= VECTOR_CACHE_IDLE]:
+            for key in [k for k, v in _vector_cache.items() if now - v[4] >= VECTOR_CACHE_IDLE]:
                 del _vector_cache[key]
             if not _vector_cache:
                 return
@@ -327,14 +378,18 @@ def _embed_worker() -> None:
                 break
         try:
             grouped: dict[int, tuple] = {}
-            for backend, ids in items:
-                grouped.setdefault(id(backend), (backend, []))[1].extend(ids)
-            for backend, ids in grouped.values():
+            for backend, ids, pairs in items:
+                group = grouped.setdefault(id(backend), (backend, [], []))
+                group[1].extend(ids)
+                group[2].extend(pairs)
+            for backend, ids, pairs in grouped.values():
                 try:
                     if not backend.db_path.exists():  # deleted meanwhile: never recreate it
                         continue
                     with backend._get_conn() as conn:
-                        backend._embed_rows(conn, ids)
+                        if pairs:  # vectors a search already made
+                            backend._write_vectors(conn, pairs)
+                        backend._embed_rows(conn, backend._without_vector(conn, ids))
                 except Exception as e:  # noqa: BLE001 - the next search embeds whatever is missing
                     logger.warning(f"Background embedding failed: {e}")
         finally:
@@ -342,13 +397,25 @@ def _embed_worker() -> None:
                 _embed_queue.task_done()
 
 
-def _embed_later(backend, ids: List[int]) -> None:
+# Saves and the background embedder's vector writes in this process take turns on a lock per
+# database. Without it the second writer got SQLITE_BUSY, and SQLite's retry sleep rounds up to
+# the 15.6 ms timer tick on Windows: a save that met a vector write took 15-30 ms longer. Striped,
+# so the number of locks stays fixed however many databases (hosted: one per user) are open.
+_write_locks = tuple(threading.RLock() for _ in range(64))
+
+
+def _write_lock(backend) -> "threading.RLock":
+    return _write_locks[hash(backend._resolved_path()) % len(_write_locks)]
+
+
+def _embed_later(backend, ids: list[int], pairs: list | None = None) -> None:
+    """Embed *ids* in the background, and write (entry_id, blob) *pairs* already embedded."""
     global _embed_thread
     with _embed_lock:
         if _embed_thread is None or not _embed_thread.is_alive():
             _embed_thread = threading.Thread(target=_embed_worker, name="cognicore-embed", daemon=True)
             _embed_thread.start()
-    _embed_queue.put((backend, ids))
+    _embed_queue.put((backend, ids, pairs or []))
 
 
 def wait_for_embeddings() -> None:
@@ -457,6 +524,7 @@ class SQLiteMemoryBackend(MemoryBackend):
                     END;
                 """)
             self._init_vector_version(conn)
+            self._init_vector_changes(conn)
 
     @staticmethod
     def _init_vector_version(conn) -> None:
@@ -473,6 +541,28 @@ class SQLiteMemoryBackend(MemoryBackend):
         conn.execute(f"CREATE TRIGGER IF NOT EXISTS memory_vectors_ad AFTER DELETE ON memory_entries {bump}")
         conn.execute("CREATE TRIGGER IF NOT EXISTS memory_vectors_au AFTER UPDATE OF embedding_vec, embedding_json, "
                      f"state, category, scope, scope_id ON memory_entries {bump}")
+
+    @staticmethod
+    def _init_vector_changes(conn) -> None:
+        """Which rows each counter bump was for (the last VECTOR_CHANGES_KEPT), so the vector cache
+        re-reads only those rows after a save instead of every vector in the database."""
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_vector_changes'"
+                        ).fetchone():
+            return
+        conn.execute("CREATE TABLE IF NOT EXISTS memory_vector_changes "
+                     "(seq INTEGER PRIMARY KEY, entry_id INTEGER NOT NULL)")
+        log = "INSERT INTO memory_vector_changes (entry_id) VALUES"
+        # The same events as the counter's triggers, one row each, so the two always agree.
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS memory_vector_log_ai AFTER INSERT ON memory_entries "
+                     f"BEGIN {log} (new.entry_id); END")
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS memory_vector_log_ad AFTER DELETE ON memory_entries "
+                     f"BEGIN {log} (old.entry_id); END")
+        conn.execute("CREATE TRIGGER IF NOT EXISTS memory_vector_log_au AFTER UPDATE OF embedding_vec, embedding_json, "
+                     f"state, category, scope, scope_id ON memory_entries BEGIN {log} (new.entry_id); END")
+        # The newest row is never deleted, so seq keeps counting up. VECTOR_CHANGES_KEPT is a
+        # fixed number (no user input) in this statement.
+        conn.execute("CREATE TRIGGER IF NOT EXISTS memory_vector_log_trim AFTER INSERT ON memory_vector_changes "
+                     f"BEGIN DELETE FROM memory_vector_changes WHERE seq <= new.seq - {VECTOR_CHANGES_KEPT}; END")
 
     def _migrate_schema(self, conn):
         """Auto-add v2 lifecycle columns and session tables to existing databases."""
@@ -619,7 +709,7 @@ class SQLiteMemoryBackend(MemoryBackend):
         if self.provider and not self.embed_in_background:
             embedding = _vec_to_blob(self.provider.embed(entry.text or entry.action))
 
-        with self._get_conn() as conn:
+        with _write_lock(self), self._get_conn() as conn:
             entry_id = self._insert(conn, entry, embedding)
         if self.provider and self.embed_in_background:
             _embed_later(self, [int(entry_id)])
@@ -643,7 +733,7 @@ class SQLiteMemoryBackend(MemoryBackend):
                 for i, vec in zip(chunk, vecs):
                     embeddings[i] = _vec_to_blob(vec)
 
-        with self._get_conn() as conn:
+        with _write_lock(self), self._get_conn() as conn:
             ids = [self._insert(conn, e, emb) for e, emb in zip(entries, embeddings)]
         if self.provider and self.embed_in_background:
             _embed_later(self, [int(i) for i in ids])
@@ -875,7 +965,8 @@ class SQLiteMemoryBackend(MemoryBackend):
         # the start), unless nothing matches the keywords. On LongMemEval, whose memories are
         # chat windows, blending in the truncated vectors lost 9 points of recall.
         window = int(getattr(self.provider, "max_tokens", None) or MEANING_WINDOW)
-        texts = self._texts(conn, list(candidates), include_action=True) if keyword else {}
+        stored = self._text_and_action(conn, list(candidates)) if keyword else {}
+        texts = {entry_id: text or action for entry_id, (text, action) in stored.items()}
         terms = _query_terms(query)
         scores = {}
         strong_keyword = set()  # kept by the floor below whatever their blended score
@@ -901,7 +992,10 @@ class SQLiteMemoryBackend(MemoryBackend):
 
         identifiers = self._query_identifiers(query)
         if identifiers:
-            exact = {entry_id for entry_id, text in self._texts(conn, list(scores)).items()
+            # Memory text only (not the action), as read above when keywords matched.
+            own = ({entry_id: stored[entry_id][0] for entry_id in scores if entry_id in stored} if stored
+                   else self._texts(conn, list(scores)))
+            exact = {entry_id for entry_id, text in own.items()
                      if all(ident in text.lower() for ident in identifiers)}
             if exact:
                 scores = {entry_id: (0.5 if entry_id in exact else 0.0) + score / 2
@@ -1011,18 +1105,16 @@ class SQLiteMemoryBackend(MemoryBackend):
         vectors are served from the in-memory cache until a row changes.
         """
         dim = len(query_vec)
-        key = version = None
+        key = version = seq = None
         if _np is not None and not metadata_filters:
-            try:
-                version = tuple(conn.execute("SELECT token, n FROM memory_vector_version WHERE id = 1").fetchone())
-            except (sqlite3.Error, TypeError):
-                version = None
+            version, seq = self._vector_version(conn)
             if version is not None:
                 key = (self._resolved_path(), where, tuple(params), dim)
-                cached = _cache_get(key, version)
-                if cached is not None:
-                    ids_arr, matrix = cached
-                    return _Similarity(ids_arr, matrix @ _np.asarray(query_vec, dtype=_np.float32))
+                cached = _cache_get(key)
+                if cached is not None and cached[0] != version:
+                    cached = self._patch_vectors(conn, key, cached, version, seq, where, params, dim)
+                if cached is not None and cached[0] == version:
+                    return _Similarity(cached[2], cached[3] @ _np.asarray(query_vec, dtype=_np.float32))
         sql = (
             "SELECT m.entry_id, m.embedding_vec, "
             "CASE WHEN m.embedding_vec IS NULL THEN m.embedding_json END AS legacy_json"
@@ -1049,31 +1141,99 @@ class SQLiteMemoryBackend(MemoryBackend):
             ids.append(row["entry_id"])
             blobs.append(blob)
 
-        if key is not None and not converted and not missing:
-            # Every row has a current vector: keep them as one matrix for the next searches.
-            matrix = _np.zeros((len(blobs), dim), dtype=_np.float32)
-            for width, dtype in ((2, _np.float16), (4, _np.float32)):
-                rows = [i for i, b in enumerate(blobs) if len(b) == dim * width]
-                if rows:
-                    matrix[rows] = _np.frombuffer(b"".join(blobs[i] for i in rows), dtype=dtype).reshape(len(rows), dim)
-            ids_arr = _np.asarray(ids, dtype=_np.int64)
-            _cache_put(key, version, ids_arr, matrix)
+        if converted:
+            conn.executemany("UPDATE memory_entries SET embedding_vec = ? WHERE entry_id = ?", converted)
+        embedded = (self._embed_rows(conn, missing[:BACKFILL_PER_SEARCH], write=not self.embed_in_background)
+                    if missing else [])
+        for entry_id, blob in embedded:
+            ids.append(entry_id)
+            blobs.append(blob)
+
+        if key is not None and not converted and len(embedded) == len(missing):
+            # Every row has a current vector: keep them as one matrix for the next searches. The
+            # vectors just embedded were written after `version`; the next search re-reads them.
+            ids_arr, matrix = _sorted_matrix(ids, blobs, dim)
+            _cache_put(key, version, seq, ids_arr, matrix)
             if not ids:
                 return {}
             return _Similarity(ids_arr, matrix @ _np.asarray(query_vec, dtype=_np.float32))
-
-        if converted:
-            conn.executemany("UPDATE memory_entries SET embedding_vec = ? WHERE entry_id = ?", converted)
-        if missing:
-            for entry_id, blob in self._embed_rows(conn, missing[:BACKFILL_PER_SEARCH]):
-                ids.append(entry_id)
-                blobs.append(blob)
         if not ids:
             return {}
         return dict(zip(ids, _dot_all(blobs, query_vec)))
 
-    def _embed_rows(self, conn, entry_ids: List[int]) -> List[tuple]:
-        """Embed the given rows, save their vectors, and return (entry_id, blob) pairs."""
+    @staticmethod
+    def _vector_version(conn) -> tuple:
+        """((token, n), last change seq) read together, or (None, None) without the counter."""
+        try:
+            row = conn.execute("SELECT token, n, (SELECT max(seq) FROM memory_vector_changes) "
+                               "FROM memory_vector_version WHERE id = 1").fetchone()
+        except sqlite3.Error:
+            row = None
+        if row is None:
+            return None, None
+        return (row[0], row[1]), row[2] or 0
+
+    def _patch_vectors(self, conn, key, cached, version, seq, where: str, params: list[Any], dim: int):
+        """The cached (version, seq, ids, matrix) brought up to *version* by re-reading only the
+        rows logged as changed since it was made, or None when it has to be reloaded whole."""
+        old_version, old_seq, ids, matrix = cached
+        if old_version[0] != version[0] or old_seq > seq or version[1] - old_version[1] > VECTOR_PATCH_MAX:
+            return None
+        changed = [row[0] for row in conn.execute(
+            "SELECT entry_id FROM memory_vector_changes WHERE seq > ? AND seq <= ?", (old_seq, seq))]
+        if len(changed) != version[1] - old_version[1]:
+            return None  # the log no longer covers every change since then
+        changed = sorted(set(changed))
+        marks = ",".join("?" * len(changed))  # placeholder count only; ids are parameters
+        sql = (
+            "SELECT m.entry_id, m.embedding_vec, m.embedding_vec IS NULL AND m.embedding_json IS NOT NULL "
+            f"FROM memory_entries m WHERE m.entry_id IN ({marks})" + where
+        )  # nosec B608 - fixed column names only; values are ? parameters
+        new_ids: list[int] = []
+        new_blobs: list[bytes] = []
+        missing: list[int] = []
+        for entry_id, blob, legacy in conn.execute(sql, [*changed, *params]):
+            if legacy:
+                return None  # converted on the full read
+            if _blob_fits(blob, dim):
+                new_ids.append(entry_id)
+                new_blobs.append(blob)
+            else:
+                missing.append(entry_id)
+        if len(missing) > BACKFILL_PER_SEARCH:
+            return None
+        if missing:
+            embedded = self._embed_rows(conn, missing, write=not self.embed_in_background)
+            if len(embedded) != len(missing):
+                return None
+            for entry_id, blob in embedded:
+                new_ids.append(entry_id)
+                new_blobs.append(blob)
+        ids, matrix = _merge_rows(ids, matrix, changed, *_sorted_matrix(new_ids, new_blobs, dim))
+        _cache_put(key, version, seq, ids, matrix)
+        return version, seq, ids, matrix
+
+    def _without_vector(self, conn, entry_ids: list[int]) -> list[int]:
+        """The given rows that still have no vector of the provider's size. A search right after
+        a save embeds the new row itself; the background worker then skips it."""
+        dim = getattr(self.provider, "dimension", None)
+        if not entry_ids or not isinstance(dim, int):
+            return entry_ids
+        done: set = set()
+        for start in range(0, len(entry_ids), 500):
+            chunk = entry_ids[start:start + 500]
+            marks = ",".join("?" * len(chunk))  # placeholder count only; ids are parameters
+            done.update(entry_id for entry_id, blob in conn.execute(
+                f"SELECT entry_id, embedding_vec FROM memory_entries WHERE entry_id IN ({marks})",  # nosec B608
+                chunk) if _blob_fits(blob, dim))
+        return [entry_id for entry_id in entry_ids if entry_id not in done]
+
+    def _embed_rows(self, conn, entry_ids: list[int], write: bool = True) -> list[tuple]:
+        """Embed the given rows, save their vectors, and return (entry_id, blob) pairs.
+
+        With write=False the background worker saves them instead, so a search does not wait for
+        the write (and its sync to disk, 10-15 ms on Windows).
+        """
         if not entry_ids or not self.provider:
             return []
         texts = self._texts(conn, entry_ids, include_action=True)
@@ -1088,12 +1248,21 @@ class SQLiteMemoryBackend(MemoryBackend):
             except Exception as e:  # noqa: BLE001 - any provider failure; the next search embeds the rest
                 logger.warning(f"Embedding backfill failed: {e}")
                 break  # what was embedded is kept
-            done = [(entry_id, _vec_to_blob(vec)) for (entry_id, _), vec in zip(chunk, vecs)]
-            conn.executemany("UPDATE memory_entries SET embedding_vec = ? WHERE entry_id = ?",
-                             [(blob, entry_id) for entry_id, blob in done])
-            conn.commit()  # before embedding the next chunk: saves never wait behind the model
-            pairs.extend(done)
+            pairs.extend((entry_id, _vec_to_blob(vec)) for (entry_id, _), vec in zip(chunk, vecs))
+        if pairs and write:
+            self._write_vectors(conn, pairs)
+        elif pairs:
+            _embed_later(self, [], pairs)
         return pairs
+
+    def _write_vectors(self, conn, pairs: list[tuple]) -> None:
+        """Save (entry_id, blob) pairs. One write after the model has run (768 bytes a vector): no
+        transaction is open while embedding, so saves never wait behind the model, and a batch
+        costs one commit, not one per chunk, each a chance to collide with a save."""
+        with _write_lock(self):
+            conn.executemany("UPDATE memory_entries SET embedding_vec = ? WHERE entry_id = ?",
+                             [(blob, entry_id) for entry_id, blob in pairs])
+            conn.commit()
 
     def backfill_embeddings(self, batch_size: int = 256) -> int:
         """Embed every active memory that has no vector from the current provider.
@@ -1124,7 +1293,13 @@ class SQLiteMemoryBackend(MemoryBackend):
 
     def _texts(self, conn, entry_ids: List[int], include_action: bool = False) -> Dict[int, str]:
         """entry_id -> text (or action, when the text is empty and include_action is set)."""
-        out: Dict[int, str] = {}
+        return {entry_id: text or (action if include_action else "")
+                for entry_id, (text, action) in self._text_and_action(conn, entry_ids).items()}
+
+    @staticmethod
+    def _text_and_action(conn, entry_ids: list[int]) -> dict[int, tuple]:
+        """entry_id -> (text, action), each "" when empty."""
+        out: dict[int, tuple] = {}
         for start in range(0, len(entry_ids), 500):
             chunk = entry_ids[start:start + 500]
             marks = ",".join("?" * len(chunk))  # placeholder count only; ids are parameters
@@ -1132,7 +1307,7 @@ class SQLiteMemoryBackend(MemoryBackend):
                 f"SELECT entry_id, text, action FROM memory_entries WHERE entry_id IN ({marks})",  # nosec B608
                 chunk,
             ):
-                out[row["entry_id"]] = (row["text"] or (row["action"] if include_action else "") or "")
+                out[row["entry_id"]] = (row["text"] or "", row["action"] or "")
         return out
 
     def _rows_by_id(self, conn, entry_ids: List[int]) -> Dict[int, sqlite3.Row]:

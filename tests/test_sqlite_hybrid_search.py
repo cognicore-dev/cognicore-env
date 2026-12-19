@@ -555,3 +555,131 @@ def test_background_embedding_waits_for_a_burst_of_saves_and_writes_them_togethe
     assert sum(calls) == 10 and len(calls) <= 2
     with backend._get_conn() as conn:
         assert conn.execute("SELECT COUNT(*) FROM memory_entries WHERE embedding_vec IS NULL").fetchone()[0] == 0
+
+
+# After a save the cached vectors are patched from the change log, not reloaded whole.
+
+
+def _patches(monkeypatch):
+    """Record what each _patch_vectors call returned (None: reloaded whole)."""
+    seen = []
+    real = SQLiteMemoryBackend._patch_vectors
+
+    def spy(self, *args):
+        out = real(self, *args)
+        seen.append(out is not None)
+        return out
+
+    monkeypatch.setattr(SQLiteMemoryBackend, "_patch_vectors", spy)
+    return seen
+
+
+def _fresh_ids(backend, query, **kw):
+    sb.clear_vector_cache()
+    return _ids(backend.search(query, **kw))
+
+
+@pytest.mark.parametrize("background", [False, True], ids=["sync", "background"])
+def test_vector_cache_rereads_only_changed_rows_and_ranks_as_a_full_reload(tmp_path, monkeypatch, background):
+    sb.clear_vector_cache()
+    seen = _patches(monkeypatch)
+    backend = SQLiteMemoryBackend(str(tmp_path / "p.db"), provider=HashedProvider(), embed_in_background=background)
+    id_map = _load_search_set(backend, filler=50)
+    sb.wait_for_embeddings()
+    queries = [q["q"] for q in SEARCH_SET["queries"][:12]]
+    for q in queries:
+        backend.search(q, top_k=5)
+    ids = list(id_map)
+    steps = [
+        lambda: backend.store(MemoryEntry(text="the release checklist moved to the wiki", category="general")),
+        lambda: backend.store_many([MemoryEntry(text=f"standup note {i} about the wiki", category="general")
+                                    for i in range(3)]),
+        lambda: backend.update(ids[0], state="archived"),
+        lambda: backend.update(ids[1], category="other"),
+        lambda: backend.delete(ids[2]),
+    ]
+    for step in steps:
+        step()
+        for q in queries[:4]:
+            patched = _ids(backend.search(q, top_k=5))
+            assert patched == _fresh_ids(backend, q, top_k=5), q
+            sb.wait_for_embeddings()
+    assert seen and all(seen)  # every change was applied as a patch
+
+
+def test_vector_cache_reloads_whole_when_the_change_log_is_trimmed(tmp_path, monkeypatch):
+    sb.clear_vector_cache()
+    monkeypatch.setattr(sb, "VECTOR_CHANGES_KEPT", 2)  # the log keeps two changes
+    seen = _patches(monkeypatch)
+    backend = SQLiteMemoryBackend(str(tmp_path / "t.db"), provider=ConceptProvider())
+    backend.store(MemoryEntry(text="lunch at noon", category="general"))
+    backend.search("ocean", top_k=3)
+    sea = backend.store_many([MemoryEntry(text=f"the sea was calm {i}", category="general") for i in range(4)])
+    assert set(_ids(backend.search("ocean", top_k=5))) == set(sea)
+    assert seen == [False]
+    with backend._get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM memory_vector_changes").fetchone()[0] == 2
+
+
+def test_database_from_before_the_change_log_gets_it(tmp_path, monkeypatch):
+    import sqlite3
+
+    sb.clear_vector_cache()
+    path = tmp_path / "old.db"
+    SQLiteMemoryBackend(str(path), provider=ConceptProvider()).store(MemoryEntry(text="lunch", category="general"))
+    with sqlite3.connect(path) as conn:
+        for name in ("ai", "ad", "au", "trim"):
+            conn.execute(f"DROP TRIGGER memory_vector_log_{name}")
+        conn.execute("DROP TABLE memory_vector_changes")
+    seen = _patches(monkeypatch)
+    backend = SQLiteMemoryBackend(str(path), provider=ConceptProvider())
+    backend.search("ocean", top_k=3)
+    sea = backend.store(MemoryEntry(text="the sea was calm", category="general"))
+    assert _ids(backend.search("ocean", top_k=1)) == [sea] and seen == [True]
+
+
+def test_background_search_leaves_its_vector_write_to_the_worker_which_embeds_nothing_twice(tmp_path, monkeypatch):
+    sb.clear_vector_cache()
+    monkeypatch.setattr(sb, "EMBED_QUIET", 0.5)  # the worker waits, so the search below comes first
+    provider = HashedProvider()
+    embedded = []
+    real = provider.embed_batch
+    monkeypatch.setattr(provider, "embed_batch", lambda texts: embedded.extend(texts) or real(texts))
+    backend = SQLiteMemoryBackend(str(tmp_path / "w.db"), provider=provider, embed_in_background=True)
+    backend.store(MemoryEntry(text="lunch at noon", category="general"))
+    sb.wait_for_embeddings()
+    backend.search("lunch", top_k=1)  # cached
+    text = "the deploy runbook lives in the ops wiki"
+    entry_id = backend.store(MemoryEntry(text=text, category="general"))
+    assert _ids(backend.search("deploy runbook wiki", top_k=1)) == [entry_id]  # found by meaning at once
+    sb.wait_for_embeddings()
+    assert embedded.count(text) == 1
+    with backend._get_conn() as conn:
+        blob = conn.execute("SELECT embedding_vec FROM memory_entries WHERE entry_id = ?", (entry_id,)).fetchone()[0]
+    assert blob == sb._vec_to_blob(provider._vec(text))
+
+
+def test_saves_and_vector_writes_to_one_database_share_a_write_lock(tmp_path):
+    one = SQLiteMemoryBackend(str(tmp_path / "l.db"))
+    two = SQLiteMemoryBackend(str(tmp_path / "l.db"))
+    assert sb._write_lock(one) is sb._write_lock(two)
+    with sb._write_lock(one):  # reentrant: a vector write inside a held lock does not deadlock
+        one.store(MemoryEntry(text="saved while the lock is held", category="general"))
+
+
+def test_keyword_coverage_counts_word_prefixes_both_ways():
+    import random
+    import re
+
+    def reference(terms, text):  # the word-by-word definition
+        words = set(re.findall(r"\w+", text.lower()))
+        return sum(1 for t in terms if any(w.startswith(t) or (len(w) > 2 and t.startswith(w)) for w in words)) / len(terms)
+
+    assert sb._coverage(["schedul", "job"], "Cron schedules the jobs") == 1.0
+    assert sb._coverage(["credential"], "the cred store") == 1.0  # a word of 3+ letters it starts with
+    assert sb._coverage(["credential"], "cr ed") == 0.0  # shorter words do not count
+    rng = random.Random(7)
+    for _ in range(5000):
+        text = " ".join("".join(rng.choice("abc_1") for _ in range(rng.randint(1, 5))) for _ in range(rng.randint(0, 6)))
+        terms = ["".join(rng.choice("abc_1") for _ in range(rng.randint(1, 6))) for _ in range(rng.randint(1, 4))]
+        assert sb._coverage(terms, text) == reference(terms, text), (terms, text)
