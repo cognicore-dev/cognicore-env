@@ -12,6 +12,7 @@ import threading
 import time
 from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from itertools import islice
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -423,6 +424,13 @@ def wait_for_embeddings() -> None:
     _embed_queue.join()
 
 
+# Databases whose tables this process has set up: (class's _init_db, path) -> (token, schema
+# version). A few hundred bytes each; the oldest are forgotten past SCHEMA_READY_KEPT.
+SCHEMA_READY_KEPT = 4096
+_schema_ready: "OrderedDict[tuple, tuple]" = OrderedDict()
+_schema_ready_lock = threading.Lock()
+
+
 class SQLiteMemoryBackend(MemoryBackend):
     """
     SQLite-backed memory store with FTS5 for text search and optional
@@ -437,16 +445,62 @@ class SQLiteMemoryBackend(MemoryBackend):
         # Save without waiting for the embedding model; a worker thread embeds right after, and a
         # search before it finishes still finds the memory by keyword (and embeds missing rows).
         self.embed_in_background = embed_in_background
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_db()
+        if not self.db_path.parent.is_dir():  # mkdir on an existing folder costs 0.3 ms on Windows
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # The MCP servers open a backend per tool call, and checking every table, column and
+        # trigger again cost 3 ms each time; a database this process has set up already is
+        # checked with one small read instead. Either way it is set up when this returns.
+        if not self._schema_known():
+            self._init_db()
+            self._remember_schema()
+
+    @staticmethod
+    def _schema_identity_of(conn):
+        """(database token, schema version, 1) read on *conn*, or None. The token is random per
+        database, so a file deleted and made again, or swapped for another, never matches; the
+        schema version changes with every table, column or trigger added by anyone; without the
+        project-key marker the full set-up runs, and with it that migration."""
+        try:
+            row = conn.execute(
+                "SELECT (SELECT token FROM memory_vector_version WHERE id = 1), "
+                "(SELECT schema_version FROM pragma_schema_version), "
+                "EXISTS (SELECT 1 FROM cognicore_meta WHERE key = 'project_keys_v2:sessions')"
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        return tuple(row) if row and row[0] is not None and row[2] else None
+
+    def _schema_identity(self):
+        with closing(self._get_conn()) as conn:
+            return self._schema_identity_of(conn)
+
+    def _schema_key(self) -> tuple:
+        return (type(self)._init_db, self._resolved_path())
+
+    def _schema_known(self) -> bool:
+        """Whether this process has set up this database's tables already and nothing changed since."""
+        known = _schema_ready.get(self._schema_key())
+        return known is not None and self._schema_identity() == known
+
+    def _remember_schema(self) -> None:
+        identity = self._schema_identity()
+        if identity is None:
+            return
+        with _schema_ready_lock:
+            _schema_ready[self._schema_key()] = identity
+            _schema_ready.move_to_end(self._schema_key())
+            while len(_schema_ready) > SCHEMA_READY_KEPT:
+                _schema_ready.popitem(last=False)
 
     def _resolved_path(self) -> str:
-        """The database's absolute path (the vector cache key), resolved once: resolving asks the
-        file system each time. A relative path is resolved again if the working folder changes."""
+        """The database's absolute path (the vector and schema cache key), made once per backend.
+        A relative path is made again if the working folder changes. A string operation, not
+        Path.resolve, which asks the file system (0.3 ms on Windows, paid per MCP tool call): two
+        spellings of one file only get two cache entries, each checked against the database."""
         where = None if self.db_path.is_absolute() else os.getcwd()
         memo = getattr(self, "_resolved", None)
         if memo is None or memo[0] != self.db_path or memo[1] != where:
-            memo = (self.db_path, where, str(self.db_path.resolve()))
+            memo = (self.db_path, where, os.path.normcase(os.path.abspath(self.db_path)))
             self._resolved = memo
         return memo[2]
 
@@ -545,10 +599,8 @@ class SQLiteMemoryBackend(MemoryBackend):
     @staticmethod
     def _init_vector_changes(conn) -> None:
         """Which rows each counter bump was for (the last VECTOR_CHANGES_KEPT), so the vector cache
-        re-reads only those rows after a save instead of every vector in the database."""
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_vector_changes'"
-                        ).fetchone():
-            return
+        re-reads only those rows after a save instead of every vector in the database. Every
+        statement is IF NOT EXISTS, so a trigger dropped by another program is put back."""
         conn.execute("CREATE TABLE IF NOT EXISTS memory_vector_changes "
                      "(seq INTEGER PRIMARY KEY, entry_id INTEGER NOT NULL)")
         log = "INSERT INTO memory_vector_changes (entry_id) VALUES"

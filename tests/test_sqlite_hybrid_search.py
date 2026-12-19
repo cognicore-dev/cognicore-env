@@ -683,3 +683,47 @@ def test_keyword_coverage_counts_word_prefixes_both_ways():
         text = " ".join("".join(rng.choice("abc_1") for _ in range(rng.randint(1, 5))) for _ in range(rng.randint(0, 6)))
         terms = ["".join(rng.choice("abc_1") for _ in range(rng.randint(1, 6))) for _ in range(rng.randint(1, 4))]
         assert sb._coverage(terms, text) == reference(terms, text), (terms, text)
+
+
+# A backend per MCP tool call: the tables are set up once per database and process.
+
+
+def _init_calls(monkeypatch):
+    calls = []
+    real = SQLiteMemoryBackend._init_db
+    monkeypatch.setattr(SQLiteMemoryBackend, "_init_db", lambda self: calls.append(1) or real(self))
+    return calls
+
+
+def test_reopening_a_set_up_database_skips_the_table_checks(tmp_path, monkeypatch):
+    calls = _init_calls(monkeypatch)
+    path = str(tmp_path / "o.db")
+    first = SQLiteMemoryBackend(path)
+    entry_id = first.store(MemoryEntry(text="the sea was calm", category="general"))
+    again = SQLiteMemoryBackend(path)
+    with again._get_conn() as conn:
+        assert conn.execute("SELECT text FROM memory_entries WHERE entry_id = ?", (entry_id,)).fetchone()[0] \
+            == "the sea was calm"
+    assert calls == [1]
+
+
+def test_tables_are_checked_again_after_a_schema_change_or_a_new_file(tmp_path, monkeypatch):
+    import gc
+    import sqlite3
+    from contextlib import closing
+
+    calls = _init_calls(monkeypatch)
+    path = tmp_path / "o.db"
+    backend = SQLiteMemoryBackend(str(path))
+    with closing(sqlite3.connect(path)) as conn:  # another program drops a trigger: set up again
+        conn.execute("DROP TRIGGER memory_vector_log_ai")
+    SQLiteMemoryBackend(str(path)).search("anything")  # checked on its first connection
+    assert len(calls) == 2
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'memory_vector_log_ai'").fetchone()
+    del backend
+    gc.collect()  # Windows keeps a file open until its connections are collected
+    path.unlink()  # a new database at the same path, even with the same schema: set up again
+    fresh = SQLiteMemoryBackend(str(path))
+    assert fresh.store(MemoryEntry(text="saved into the new file", category="general"))
+    assert len(calls) == 3
