@@ -9,6 +9,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-20
+
 ### Changed
 - **The hosted MCP server offers 10 tools by default: memory, session and documents.** These are `cognicore_remember`, `cognicore_recall`, `cognicore_forget`, `cognicore_list`, `cognicore_stats`, `cognicore_save_session`, `cognicore_resume_session`, `cognicore_add_document`, `cognicore_list_documents` and `cognicore_remove_document`. No hosted tool accepts the conversation: `cognicore_save_session` stores only the `handoff_json`, `goal` and `current_state` it is given, and returns an error when all three are empty. Tool descriptions say only what each tool does, and the server's instructions ask the model to recall when the request needs it and to save only when the user asks or agrees. The `cognicore-memory` plugin is now 1.2.0 and matches this. The local stdio server and the `cognicore` plugin are unchanged.
 - **Opt-in tool groups on the hosted server: `experience`, `figma`, `elevenlabs` and `teams`.** Whoever runs the server can offer them by listing them in the `COGNICORE_TOOLSETS` environment variable (or setting `all`), for example when self-hosting. Users cannot turn them on from their AI app, and `mcp.cognicoree.tech` does not offer them.

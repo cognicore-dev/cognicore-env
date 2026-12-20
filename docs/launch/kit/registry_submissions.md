@@ -5,12 +5,12 @@
 `server.json` currently lists only the hosted server. At the next release, add the local package so registry clients can run it locally. This is a proposed change, not yet applied; bump the version with the release:
 
 ```json
-"version": "0.13.0",
+"version": "0.14.0",
 "packages": [
   {
     "registryType": "pypi",
     "identifier": "cognicore-env",
-    "version": "0.13.0",
+    "version": "0.14.0",
     "runtimeHint": "uvx",
     "transport": { "type": "stdio" },
     "environmentVariables": [
@@ -26,7 +26,7 @@ Update `description` too: "Memory that moves between agents (Claude Code, Codex,
 
 - **Name:** CogniCore
 - **Short:** Memory that moves between agents: local, automatic, about 450-token briefs.
-- **Install (stdio):** `uvx --from "cognicore-env[mcp]==0.13.0" cognicore-mcp`, with env `COGNICORE_TOOLSETS=memory,session`
+- **Install (stdio):** `uvx --from "cognicore-env[mcp]==0.14.0" cognicore-mcp`, with env `COGNICORE_TOOLSETS=memory,session`
 - **Tags:** memory, context, claude-code, codex, sessions, handoff
 
 ## Claude Code plugin directory
