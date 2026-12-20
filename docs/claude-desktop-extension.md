@@ -37,7 +37,7 @@ If you have the bundled `.mcpb` package:
       "command": "uvx",
       "args": [
         "--from",
-        "cognicore-env[extension]==0.13.0",
+        "cognicore-env[extension]==0.14.0",
         "cognicore-extension"
       ]
     }

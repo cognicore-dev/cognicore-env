@@ -31,7 +31,7 @@ If you use uv, install the CLI with `uv tool install "cognicore-env[mcp]"`. Use 
 
 ```bash
 # Local server: memory stays on this machine (needs uv)
-claude mcp add cognicore -- uvx --from "cognicore-env[mcp]==0.13.0" cognicore-mcp
+claude mcp add cognicore -- uvx --from "cognicore-env[mcp]==0.14.0" cognicore-mcp
 
 # Hosted server: shared with claude.ai, Desktop and mobile (sign in with GitHub)
 claude mcp add --transport http cognicore https://mcp.cognicoree.tech/mcp/stream
@@ -115,7 +115,7 @@ Each client names its config fields differently, so copy the block for yours. Ev
   "mcpServers": {
     "cognicore": {
       "command": "uvx",
-      "args": ["--from", "cognicore-env[mcp]==0.13.0", "cognicore-mcp"]
+      "args": ["--from", "cognicore-env[mcp]==0.14.0", "cognicore-mcp"]
     }
   }
 }
@@ -135,7 +135,7 @@ VS Code uses `servers`, not `mcpServers`, and needs a `type`.
     "cognicore": {
       "type": "stdio",
       "command": "uvx",
-      "args": ["--from", "cognicore-env[mcp]==0.13.0", "cognicore-mcp"]
+      "args": ["--from", "cognicore-env[mcp]==0.14.0", "cognicore-mcp"]
     }
   }
 }
@@ -152,7 +152,7 @@ Hosted: `"cognicore": { "type": "http", "url": "https://mcp.cognicoree.tech/mcp/
   "mcpServers": {
     "cognicore": {
       "command": "uvx",
-      "args": ["--from", "cognicore-env[mcp]==0.13.0", "cognicore-mcp"],
+      "args": ["--from", "cognicore-env[mcp]==0.14.0", "cognicore-mcp"],
       "disabled": false
     }
   }
@@ -170,7 +170,7 @@ Hosted: `"cognicore": { "type": "streamableHttp", "url": "https://mcp.cognicoree
   "mcpServers": {
     "cognicore": {
       "command": "uvx",
-      "args": ["--from", "cognicore-env[mcp]==0.13.0", "cognicore-mcp"]
+      "args": ["--from", "cognicore-env[mcp]==0.14.0", "cognicore-mcp"]
     }
   }
 }
