@@ -106,27 +106,49 @@ _FILE_EXT = (r"(?:py|pyi|ts|tsx|js|jsx|mjs|cjs|sql|prisma|json|ya?ml|toml|ini|cf
 # (kind, pattern) — earlier patterns claim their span first.
 _VALUE_PATTERNS: List[Tuple[str, re.Pattern]] = [
     ("redacted", re.compile(r"\[REDACTED:[a-z_]+\]")),
+    # Parentheses are kept when balanced, so a Wikipedia-style ".../Foo_(bar)" is not cut at "(bar".
     ("url", re.compile(r"\b(?:https?|s3|gs|wss?|ftp|ssh|git|file|postgres(?:ql)?|mysql|redis|mongodb)://"
-                       r"[^\s<>\"')\]]+[^\s<>\"')\].,;:!?]")),
+                       r"(?:[^\s<>\"'()\]]|\([^\s<>\"'()]*\))*"
+                       r"(?:[^\s<>\"'()\].,;:!?]|\([^\s<>\"'()]*\))")),
     ("money", re.compile(r"[$€£¥₹]\s?\d[\d,]*(?:\.\d+)?(?:\s?(?:k|m|bn|million|billion))?(?:/\w+)?")),
-    # A path starts at a root (/, ./, ../, ~/), has 2+ slashes, or ends in a file extension.
+    # A path starts at a root (/, ./, ../, ~/, C:/), has 2+ slashes, or ends in a file extension.
+    # Windows paths (C:\dir\file, \\server\share) are matched whole, not cut to the file name.
     # Prose like "Decimal/ROUND_HALF_UP" or "staging/reviewer" is not a path.
     ("path", re.compile(
-        r"(?<![\w@])(?:(?:\.{1,2}|~)?/(?:[\w.\-]+/)*[\w.\-]*[\w\-]"
+        r"(?<![\w@])(?:(?:[A-Za-z]:|\.{1,2}|~)?/(?:[\w.\-]+/)*[\w.\-]*[\w\-]"
+        r"|(?:[A-Za-z]:|\\)\\(?:[\w.\-]+\\)*[\w.\-]*[\w\-]"
         r"|(?:[\w.\-]+/){2,}[\w.\-]*[\w\-]"
         r"|(?:[\w.\-]+/)+[\w\-]+(?:\.[\w\-]+)*\.[A-Za-z0-9]{1,8}\b)")),
+    # UUIDs and cloud resource ids (i-0abc..., vol-..., sg-...) whole, before "hash" or "code"
+    # can claim one of their hex groups.
+    ("id", re.compile(
+        r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+        r"|(?<![\w-])(?:i|vol|sg|subnet|vpc|ami|snap|eni|igw|rtb|nat|eipalloc|lt)-[0-9a-f]{8,17}\b")),
+    # host:port and IPv4 addresses, before "domain" drops the port and "version" reads an IP.
+    ("address", re.compile(
+        r"(?<![\w.\-])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?::\d{2,5})?(?![\w\-]|\.\w)"
+        r"|(?<![\w.\-])(?:localhost|(?:[a-z0-9-]+\.)+[a-z]{2,}):\d{2,5}(?![\w\-]|\.\w)", re.IGNORECASE)),
     ("file", re.compile(rf"\b[\w\-]+(?:\.[\w\-]+)*\.{_FILE_EXT}\b")),
     ("domain", re.compile(
         r"\b(?:[a-z0-9-]+\.)+(?:com|dev|io|ai|org|net|app|co|sh|xyz|cloud|tech|so|me|us|uk|in)\b", re.I)),
     ("inline_code", re.compile(r"`([^`\n]{2,80})`")),
-    ("assignment", re.compile(r"\b[\w.\-]+=[^\s,;]+")),
+    # A command-line flag keeps its leading "--" or "-"; a full stop ending the sentence is not
+    # part of the value.
+    ("assignment", re.compile(r"(?:(?<![\w-])--?(?=\w))?\b[\w.\-]+=[^\s,;]*[^\s,;.:!?]")),
     ("env_var", re.compile(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b")),
-    ("ticket", re.compile(r"\b[A-Z][A-Z0-9]{1,9}-\d+\b")),
+    # A ticket or codename may have several parts (BLUE-HERON-47, OPS-2024-17). It never starts
+    # inside an upper-case hyphenated run, which would keep only its tail (HERON-47); after a
+    # lower-case word ("feature-PROJ-12") it still starts at the ticket.
+    ("ticket", re.compile(r"(?<![A-Za-z0-9_])(?<![A-Z0-9]-)[A-Z][A-Z0-9]{1,9}(?:-[A-Z0-9]{1,10})*-\d+\b")),
     ("color", re.compile(r"#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b")),
     ("date", re.compile(rf"\b{_MONTHS}\.?\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s+\d{{4}})?\b|"
                         r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?Z?)?\b")),
+    # "Python 3.11.4" keeps the name it versions; a function word or verb before it does not
+    # ("upgrade to 1.2.0", "tag v2.3.1-rc1").
     ("version", re.compile(
-        r"(?:\b[A-Za-z][\w+\-]*\s+)?\bv?\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.]+)?\b"
+        r"(?:\b(?!(?i:to|is|was|are|were|be|been|at|on|in|of|from|for|and|or|the|a|an|by|with|as|"
+        r"than|via|tag|tagged|pin|pinned|bump|bumped|use|using|run|running|install|upgrade|"
+        r"downgrade|ship|deploy)\s)[A-Za-z][\w+\-]*\s+)?\bv?\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.]+)?\b"
         r"(?!\s*(?:%|percent|million|billion|thousand|k\b|x\b))")),
     ("percent", re.compile(r"\b\d+(?:\.\d+)?\s?(?:%|percent\b)")),
     ("quantity", re.compile(
@@ -134,7 +156,9 @@ _VALUE_PATTERNS: List[Tuple[str, re.Pattern]] = [
         r"hours?|h|days?|d|weeks?|months?|years?|GB|MB|KB|TB|rows|users|signups|requests|rps|qps|x)\b")),
     ("number", re.compile(r"\b\d{1,3}(?:,\d{3})+\b")),
     ("hash", re.compile(r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b")),
-    ("code", re.compile(r"\b(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{4,}\b")),
+    # Upper-case codes, kept whole when hyphenated (ABC123-DEF456, A1B2-C3D4-E5F6).
+    ("code", re.compile(r"(?<![\w-])(?=[A-Z0-9-]*\d)(?=[A-Z0-9-]*[A-Z])[A-Z0-9]{4,}(?:-[A-Z0-9]{4,})*(?![\w-])"
+                        r"|\b(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{4,}\b")),
     ("identifier", re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b")),
     ("http_status", re.compile(r"\b[1-5]\d\d(?=s?\b)(?=\s*(?:s\b|errors?|responses?|status))")),
 ]

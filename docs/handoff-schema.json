@@ -60,7 +60,7 @@
         "required": ["value", "kind"],
         "properties": {
           "value": {"type": "string"},
-          "kind": {"type": "string", "examples": ["path", "file", "url", "domain", "version", "hash", "ticket", "env_var", "code", "money", "date", "quantity", "number", "percent", "color", "assignment", "identifier", "inline_code", "http_status"]}
+          "kind": {"type": "string", "examples": ["path", "file", "url", "domain", "id", "address", "version", "hash", "ticket", "env_var", "code", "money", "date", "quantity", "number", "percent", "color", "assignment", "identifier", "inline_code", "http_status"]}
         }
       }
     },
