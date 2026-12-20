@@ -110,3 +110,43 @@ def test_outdated_codex_hooks_are_detected_and_repaired(tmp_path):
     _old_style_hooks(tmp_path)  # re-running setup repairs too, and says so
     assert "Replaced 3" in setup_codex(str(tmp_path))
     assert outdated_codex_hooks(str(tmp_path)) == 0
+
+
+def test_codex_hooks_are_not_async(tmp_path):
+    """`codex exec` never ran an async Stop hook, so no session was saved unless the model saved it."""
+    import json
+
+    from cognicore.agent_setup import setup_codex_hooks
+
+    setup_codex_hooks(str(tmp_path), python="C:/py/python.exe")
+    doc = json.loads((tmp_path / "hooks.json").read_text(encoding="utf-8"))
+    handlers = [h for groups in doc["hooks"].values() for g in groups for h in g["hooks"]]
+    assert len(handlers) == 3 and not any("async" in h for h in handlers)
+    assert doc["hooks"]["Stop"][0]["hooks"][0]["command"].endswith("-m cognicore.hooks save --agent codex")
+
+
+def test_async_stop_hook_is_detected_and_repaired(tmp_path):
+    """Hooks from setup between the Windows fix and 0.14.0: Windows commands fine, Stop async."""
+    import json
+
+    from cognicore.agent_setup import _codex_hooks, outdated_codex_hooks, repair_codex_hooks, setup_codex
+
+    def write():
+        hooks = _codex_hooks("C:/old/python.exe")
+        hooks["Stop"][0]["hooks"][0]["async"] = True
+        hooks["Notification"] = [{"hooks": [{"type": "command", "command": "notify-send hi", "async": True}]}]
+        (tmp_path / "hooks.json").write_text(json.dumps({"hooks": hooks}), encoding="utf-8")
+
+    write()
+    assert outdated_codex_hooks(str(tmp_path)) == 1  # only the Stop hook; another tool's async hook is not ours
+    assert "Repaired" in repair_codex_hooks(str(tmp_path))
+    assert outdated_codex_hooks(str(tmp_path)) == 0
+    doc = json.loads((tmp_path / "hooks.json").read_text(encoding="utf-8"))
+    stop = doc["hooks"]["Stop"][0]["hooks"][0]
+    assert "async" not in stop and stop["command"].startswith('"C:/old/python.exe"')  # same Python
+    assert doc["hooks"]["Notification"][0]["hooks"][0] == {"type": "command", "command": "notify-send hi",
+                                                           "async": True}  # other hooks kept as they were
+
+    write()  # re-running setup repairs too, and says so
+    assert "Replaced 1" in setup_codex(str(tmp_path))
+    assert outdated_codex_hooks(str(tmp_path)) == 0

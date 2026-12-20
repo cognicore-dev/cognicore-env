@@ -46,7 +46,9 @@ _HOOK_MARK = "-m cognicore.hooks"
 def _codex_hooks(python: str) -> Dict[str, list]:
     """CogniCore's Codex hooks: resume at session start, save after each turn and before compaction.
 
-    SessionEnd is not used: Codex gives it 1-3 seconds, too little for a save.
+    SessionEnd is not used: Codex gives it 1-3 seconds, too little for a save. Stop is not async:
+    `codex exec` never ran an async Stop hook, so no session was saved unless the model called the
+    save tool itself. Claude Code's plugin keeps its async Stop hook; Claude Code runs it.
     """
     def handler(args: str, **extra) -> dict:
         command = f'"{python}" {_HOOK_MARK} {args} --agent codex'
@@ -56,7 +58,7 @@ def _codex_hooks(python: str) -> Dict[str, list]:
 
     return {
         "SessionStart": [{"hooks": [handler("session-start", timeout=30, statusMessage="Loading CogniCore memory")]}],
-        "Stop": [{"hooks": [handler("save", timeout=60, **{"async": True})]}],
+        "Stop": [{"hooks": [handler("save", timeout=60)]}],
         "PreCompact": [{"hooks": [handler("save", timeout=60)]}],
     }
 
@@ -111,9 +113,15 @@ def _our_handlers(home: Optional[str]) -> list:
             for h in g.get("hooks", []) if isinstance(h, dict) and _HOOK_MARK in str(h.get("command", ""))]
 
 
+def _is_outdated(handler: dict) -> bool:
+    # A Windows command PowerShell can't run (setup before 2026-12), or an async Stop hook,
+    # which Codex never ran (setup before 0.14.0).
+    return not str(handler.get("commandWindows", "")).startswith("& ") or bool(handler.get("async"))
+
+
 def outdated_codex_hooks(home: Optional[str] = None) -> int:
-    """How many of CogniCore's Codex hooks have a Windows command PowerShell can't run (setup before 2026-12)."""
-    return sum(1 for h in _our_handlers(home) if not str(h.get("commandWindows", "")).startswith("& "))
+    """How many of CogniCore's Codex hooks are in a form Codex never ran."""
+    return sum(1 for h in _our_handlers(home) if _is_outdated(h))
 
 
 def repair_codex_hooks(home: Optional[str] = None) -> str:
@@ -122,7 +130,8 @@ def repair_codex_hooks(home: Optional[str] = None) -> str:
         return ""
     match = re.match(r'"([^"]+)"', str(_our_handlers(home)[0].get("command", "")))
     setup_codex_hooks(home, python=match.group(1) if match else None)
-    return (f"Repaired CogniCore's Codex hooks in {codex_home(home) / 'hooks.json'}: on Windows they never ran.\n"
+    return (f"Repaired CogniCore's Codex hooks in {codex_home(home) / 'hooks.json'}: in their old form Codex never "
+            "ran them (on Windows) or never ran the save after each turn.\n"
             "Codex sees changed hooks as untrusted: open Codex, run /hooks, and trust the three CogniCore hooks.")
 
 
@@ -131,7 +140,7 @@ def setup_codex(home: Optional[str] = None, remove: bool = False, hooks: bool = 
     outdated = 0 if remove else outdated_codex_hooks(home)
     lines = [setup_codex_hooks(home, remove=remove)] if hooks or remove else []
     if hooks and outdated:
-        lines.append(f"Replaced {outdated} CogniCore hook(s) whose Windows command never ran; trust them again in /hooks.")
+        lines.append(f"Replaced {outdated} CogniCore hook(s) that Codex never ran; trust them again in /hooks.")
     lines.append(_setup_agents_md(home, remove))
     return "\n".join(lines)
 
