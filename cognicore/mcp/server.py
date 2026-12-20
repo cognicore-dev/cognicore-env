@@ -59,6 +59,23 @@ _stats = {
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+def _session_project(cwd: str = "") -> str:
+    """The folder a saved session belongs to: *cwd*, else the server's working folder.
+
+    Agents start this server in the project they work in, and the hooks file sessions
+    under that folder too, so a session-start brief finds saves made through this tool.
+    The home folder and filesystem roots name no project: a server started there (a
+    desktop app) saves without one, as before.
+    """
+    try:
+        folder = Path(cwd or os.getcwd()).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return ""
+    if folder == Path.home().resolve() or folder == Path(folder.anchor) or not folder.is_dir():
+        return ""
+    return str(folder)
+
+
 def _get_data_dir() -> Path:
     """Return (and create) the persistence directory.
 
@@ -678,12 +695,13 @@ def create_mcp_server(*, allow_history: bool = False) -> "FastMCP":
         current_state: str = "",
         environment_json: str = "",
         handoff_json: str = "",
+        cwd: str = "",
     ) -> str:
         """Save work so any agent can resume it later. Cheapest: send handoff_json (written by you) instead of the full conversation.
 
         handoff_json: {"goal","current_state","completed":[str],"decisions":[str|{"what","why"}],"open_tasks":[str],"key_facts":[str],"files":[str]}. "completed": each thing finished, with its commit, PR, file or version. Keep ids, versions, paths and numbers verbatim; prefix rejected approaches with "Rejected:".
         environment_json: {"os","python_version","framework","framework_version","dependencies":{"name":"ver"}}.
-        agent: e.g. "claude-code". Secrets are redacted; saving the same content twice is a no-op."""
+        agent: e.g. "claude-code". cwd: the project folder (default: the server's). Secrets are redacted; saving the same content twice is a no-op."""
         _ensure_initialized()
         # A sync id lets `cognicore login` users see agent-saved sessions in their
         # other apps too, not only the ones the hooks save.
@@ -692,7 +710,7 @@ def create_mcp_server(*, allow_history: bool = False) -> "FastMCP":
             _runtime.backend, conversation, session_name=session_name if session_name else None,
             agent=agent, goal=goal, current_state=current_state,
             environment=_with_local_os(environment_json), supplied_handoff=handoff_json or None,
-            session_key=session_key,
+            session_key=session_key, project=_session_project(cwd),
         )
         _push_if_syncing(res, session_key)
         return res

@@ -23,6 +23,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - **Marketplace tools on the hosted server.** `cognicore_list_for_sale`, `cognicore_purchase_memory`, `cognicore_value_my_memory`, `cognicore_reputation` and `cognicore_discover_sellers` are no longer registered, so no `COGNICORE_TOOLSETS` value offers them. The code stays in the repository.
 
 ### Fixed
+- **Sessions saved through the local MCP tool are filed under their project.** `cognicore_save_session` stored no project, so the next session's start brief, which looks up the project folder, never showed them: a Codex session that saved through the tool was invisible to Claude Code's resume in the same repository. The tool now files the save under its new `cwd` argument, or else the folder the server was started in, the way the hooks do. A server started in the home folder (a desktop app) still saves without a project.
 - **The Claude Desktop config in the docs never started the server.** `docs/claude-desktop-extension.md` and `plugins/claude-desktop-extension/README.md` passed `cognicore-env[extension]` to `uvx` without `--from`, so uvx looked for a `cognicore-env` executable that the package doesn't have. If you copied that config, replace its `args` with `["--from", "cognicore-env[extension]==0.13.0", "cognicore-extension"]` and restart Claude Desktop.
 
 ### Documentation
