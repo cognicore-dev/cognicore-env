@@ -471,6 +471,70 @@ def test_urls_with_any_common_scheme():
     assert {"s3://ml-ckpt/r-0917/step-11000", "https://a.io/x"} <= vals
 
 
+# --- Exact values come out whole, never cut to a tail or split into pieces ---
+
+def _values(text):
+    return [v["value"] for v in extract_exact_values(text)]
+
+
+@pytest.mark.parametrize("text,value", [
+    # Tickets and codenames, including several hyphenated parts.
+    ("The deploy codename is BLUE-HERON-47 for now.", "BLUE-HERON-47"),
+    ("Ship it as RELEASE-CANDIDATE-2 tomorrow.", "RELEASE-CANDIDATE-2"),
+    ("Tracked in OPS-2024-17 now.", "OPS-2024-17"),
+    ("Fixes PROJ-123.", "PROJ-123"),
+    ("See JIRA-9 first.", "JIRA-9"),
+    ("Dates use ISO-8601 everywhere.", "ISO-8601"),
+    ("Branch feature-PROJ-123 is open.", "PROJ-123"),
+    # Hyphenated at the start and at the end of a sentence.
+    ("BLUE-HERON-47 is the codename.", "BLUE-HERON-47"),
+    ("The codename is BLUE-HERON-47.", "BLUE-HERON-47"),
+    ("The codename is BLUE-HERON-47", "BLUE-HERON-47"),
+    # Common values that must not be cut or mangled.
+    ("Files are UTF-8 encoded.", "UTF-8"),
+    ("Hash it with SHA-256 first.", "SHA-256"),
+    ("We call GPT-4 for summaries.", "GPT-4"),
+    ("The COVID-19 dataset is old.", "COVID-19"),
+    ("Tag v2.3.1-rc1 before Friday.", "v2.3.1-rc1"),
+    ("Upgrade to 1.2.0-beta.3 next.", "1.2.0-beta.3"),
+    # Ids, paths, URLs, addresses and flags.
+    ("UUID 3f2b8c1e-9d4a-4e7b-a1c2-0f9e8d7c6b5a is the org.", "3f2b8c1e-9d4a-4e7b-a1c2-0f9e8d7c6b5a"),
+    ("Instance i-0abc123def456 is down.", "i-0abc123def456"),
+    ("Build ABC123-DEF456 passed.", "ABC123-DEF456"),
+    ("Windows path C:\\Users\\dev\\proj\\main.py broke.", "C:\\Users\\dev\\proj\\main.py"),
+    ("Open C:/Users/dev/app.py now.", "C:/Users/dev/app.py"),
+    ("See https://en.wikipedia.org/wiki/Foo_(bar) for it.", "https://en.wikipedia.org/wiki/Foo_(bar)"),
+    ("The server listens on localhost:8080 now.", "localhost:8080"),
+    ("Bind to 0.0.0.0:5432 in prod.", "0.0.0.0:5432"),
+    ("Staging is 10.0.12.7.", "10.0.12.7"),
+    ("Use --max-old-space-size=4096 for node.", "--max-old-space-size=4096"),
+    ("Set retries=3.", "retries=3"),
+])
+def test_exact_value_comes_out_whole(text, value):
+    vals = _values(text)
+    assert value in vals
+    assert not [v for v in vals if v != value and v in value], f"{value!r} also stored in pieces: {vals}"
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Use os.path and edit README.md, e.g. in cognicore.memory.handoff now.", ["README.md"]),
+    ("We run Python 3.11.4 and FastAPI 0.110.0.", ["Python 3.11.4", "FastAPI 0.110.0"]),
+    ("Link https://a.io/x (see docs).", ["https://a.io/x"]),
+])
+def test_exact_value_patterns_do_not_overreach(text, expected):
+    assert _values(text) == expected
+
+
+def test_codename_said_in_prose_reaches_the_handoff_whole():
+    # The handoff benchmark's Codex smoke test: the resume brief carried HERON-47 and the next
+    # session answered with it.
+    conv = [{"role": "user", "content": "Note for later: the deploy codename for this project is "
+                                         "BLUE-HERON-47 and the release branch is rel/2027-q1."},
+            {"role": "assistant", "content": "Noted."}]
+    vals = [v["value"] for v in build_handoff(conv, "s", "n", 0.0)["exact_values"]]
+    assert "BLUE-HERON-47" in vals and "HERON-47" not in vals
+
+
 # --- Long, messy sessions: formatting is not a task, and sections are capped ---
 
 from cognicore.memory.handoff import MAX_FACTS, MAX_TASKS, is_fragment  # noqa: E402
