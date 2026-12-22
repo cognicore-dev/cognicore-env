@@ -9,6 +9,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **The resume brief keeps the plan the user gave for the next session.** A user's "Next session we add X …" (also "next time", "for the next session:", "tomorrow we …", "also part of next session: …") now becomes open tasks, each sentence with its values, up to the end of that message or until the user asks for something now ("Summarize where we are."). Before, those sentences had no task keyword: they were filed as facts and left out of a budgeted brief, or put in the current state, worded as if already done, when one mentioned an error code. "Don't build it yet" is not a task. An assistant's hedges ("I'd need to confirm …", "it may need to …", "I need to know …") are no longer open tasks, and tasks the user stated come before the assistant's.
+
 ## [0.14.0] — 2026-12-20
 
 ### Changed
