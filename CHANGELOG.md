@@ -9,6 +9,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **GitHub sign-in now asks which account to use.** The hosted server's GitHub sign-in sent `prompt=select_account` only for Google, so GitHub silently used whichever account the browser was signed in to: someone with a work and a personal GitHub account could end up connected to the wrong one. GitHub now shows its account picker too.
+
 ## [0.14.0] — 2026-12-20
 
 ### Changed
