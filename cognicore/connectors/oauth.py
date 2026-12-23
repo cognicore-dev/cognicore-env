@@ -649,6 +649,9 @@ No new account or password needed.</p>
             "redirect_uri": f"{base_url(request)}{CALLBACK_PATH}",
             "state": state,
             "allow_signup": "true",
+            # Show GitHub's account picker instead of silently using the account the browser is
+            # signed in to, so someone with a work and a personal account can choose (as Google does).
+            "prompt": "select_account",
         })
         return self._redirect_with_nonce(request, url, nonce)
 

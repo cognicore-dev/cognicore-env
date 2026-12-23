@@ -70,6 +70,24 @@ def _exchange(client, code, verifier, client_id, **overrides):
     return client.post("/token", data=form)
 
 
+def test_request_to_github_shows_the_account_picker(github):
+    """GitHub must ask which account to use, not take the one the browser is signed in to."""
+    client = TestClient(remote.app)
+    client_id = client.post("/register", json={"redirect_uris": [REDIRECT]}).json()["client_id"]
+    _, challenge = _pkce()
+    consent = client.get("/authorize", params={
+        "response_type": "code", "client_id": client_id, "redirect_uri": REDIRECT,
+        "code_challenge": challenge, "code_challenge_method": "S256", "state": "xyz",
+    })
+    href = re.search(r'href="(/authorize/github\?[^"]+)"', consent.text).group(1).replace("&amp;", "&")
+    to_github = client.get(href, follow_redirects=False)
+    assert to_github.status_code == 302
+    params = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(to_github.headers["location"]).query))
+    assert params["prompt"] == "select_account"
+    assert params["client_id"] == "gh-client-id"
+    assert params["state"]
+
+
 def test_oauth_routes_404_when_github_not_configured(monkeypatch):
     monkeypatch.delenv("GITHUB_CLIENT_ID", raising=False)
     monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
