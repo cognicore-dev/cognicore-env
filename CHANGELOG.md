@@ -11,6 +11,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - **GitHub sign-in now asks which account to use.** The hosted server's GitHub sign-in sent `prompt=select_account` only for Google, so GitHub silently used whichever account the browser was signed in to: someone with a work and a personal GitHub account could end up connected to the wrong one. GitHub now shows its account picker too.
+- **Remembered text is no longer split into fragments that mean nothing alone.** `cognicore_remember` stored "The search page was slow because the recipe title had no index. Adding one fixed it." as two memories, one of them just "Adding one fixed it". A sentence or clause that starts with a pronoun or connective, or has no subject, now stays with the text before it. A comma followed by a word that only begins with "and", such as "Android", no longer cuts the word. Facts from saved sessions are split by the same code, so they change too. Memories already stored are not changed.
 
 ## [0.14.0] — 2026-12-20
 
