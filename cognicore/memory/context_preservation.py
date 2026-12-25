@@ -5,6 +5,7 @@ Provides automatic context compression, session archiving, and session resumptio
 to solve token exhaustion in long LLM conversations without requiring additional LLM API calls.
 """
 
+import contextlib
 import functools
 import os
 import re
@@ -1189,6 +1190,24 @@ def resume_session(
     while budget is not None and TokenBudget.estimate_tokens(out) > budget and _drop_last_item(included, omitted):
         out = render(included, omitted)
     return out
+
+
+def saved_handoff(backend: Any, query: str | None = None,
+                  session_id: str | None = None) -> tuple[dict[str, Any], float] | None:
+    """``(handoff, saved at)`` of the session :func:`resume_session` picks for *query* or
+    *session_id* (else the latest), or None when there is no such session."""
+    picked = resume_session(backend, query=query, session_id=session_id, last_n_sessions=1, section="provenance")
+    try:
+        sid = json.loads(picked)["session_id"]
+    except (ValueError, KeyError, TypeError):  # no saved session: resume returned an error or a loose brief
+        return None
+    with contextlib.closing(backend._get_conn()) as conn:
+        row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+        if row is None and session_id:  # stored under another id (synced before ids were kept)
+            row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+    if row is None:
+        return None
+    return _load_handoff(backend, row), float(row["timestamp"] or 0.0)
 
 
 def _resume_without_sessions(backend: Any, query: Optional[str], include_action_items: bool) -> str:

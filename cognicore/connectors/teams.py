@@ -15,14 +15,20 @@ membership first; a team the user is not in is reported as not found, so its exi
 revealed. Every share, deletion, invite, join and membership change is written to the team's
 audit log. Text shared to a team has secrets redacted first.
 
+Members can also share a saved session handoff (goal, state, decisions, open tasks, exact values),
+so a teammate's agent, in any app, continues the work where the sharer's agent left it.
+
 Ids of team memories in recall look like ``team:<team_id>:<entry_id>``.
 """
 
-import hashlib
-import secrets
 import contextlib
+import hashlib
+import json
+import re
+import secrets
 import sqlite3
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -31,7 +37,9 @@ INVITE_TTL = 7 * 24 * 3600
 MAX_OWNED_TEAMS = 20
 MAX_MEMBERS = 50
 MAX_OPEN_INVITES = 20
+MAX_HANDOFFS = 500
 NAME_CHARS = 60
+SESSION_ID = re.compile(r"sess_[0-9]{8}_[0-9]{6}_[0-9a-f]{8}")
 
 
 class TeamError(ValueError):
@@ -291,6 +299,120 @@ class Teams:
             with self._conn() as conn:
                 self._audit(conn, t["team_id"], user, "forget", f"id {entry_id}")
         return ok
+
+    # --- shared session handoffs --------------------------------------------------------------
+
+    def share_handoff(self, user: str, team: str,
+                      load: Callable[[], tuple[dict[str, Any], float] | None]) -> tuple[dict[str, Any], dict]:
+        """Copy one of the user's saved session handoffs into the team's memory. Editors and owners.
+
+        *load* returns ``(handoff, saved at)`` from the user's own memory, or None; it runs only
+        after the role check, so a non-member learns nothing. Sharing the same session again
+        updates the team's copy when the session changed since, and is a no-op otherwise.
+        Returns (team, {"session_id", "status", "name"})."""
+        from cognicore.memory.context_preservation import import_handoff
+
+        t = self._require(user, team, "owner", "editor")
+        found = load()
+        if found is None:
+            raise TeamError("No saved session to share; save one first, or name one by its id or topic.")
+        doc, saved_at = json.loads(json.dumps(found[0], default=str)), found[1]  # our own copy
+        prov = doc.setdefault("provenance", {})
+        source = str(prov.get("session_id") or "")
+        # Local sessions are keyed by their folder's full path, which names the sharer's home folder.
+        prov["project"] = re.split(r"[\\/]", str(prov.get("project") or "").rstrip("\\/"))[-1]
+        external_id = f"shared:{user}:{source}"
+        backend = self.backend(t["team_id"])
+        with contextlib.closing(backend._get_conn()) as conn:
+            known = conn.execute("SELECT 1 FROM sessions WHERE external_id = ?", (external_id,)).fetchone()
+            count = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+        if not known and count >= MAX_HANDOFFS:
+            raise TeamError(f"{t['name']} already has {MAX_HANDOFFS} shared handoffs; unshare some first.")
+        res = import_handoff(backend, doc, external_id, revision=saved_at)
+        if "error" in res:
+            raise TeamError(f"That session could not be shared: {res['error']}")
+        # The handoff's searchable rows carry who shared them, like shared facts do.
+        with contextlib.closing(backend._get_conn()) as handle, handle as conn:
+            rows = conn.execute("SELECT entry_id, metadata_json FROM memory_entries WHERE session_id = ?",
+                                (res["session_id"],)).fetchall()
+            updates = []
+            for row in rows:
+                try:
+                    meta = json.loads(row["metadata_json"] or "{}")
+                except ValueError:
+                    meta = {}
+                meta = meta if isinstance(meta, dict) else {}
+                if meta.get("shared_by") != user:
+                    updates.append((json.dumps({**meta, "shared_by": user, "team_id": t["team_id"]}), row["entry_id"]))
+            conn.executemany("UPDATE memory_entries SET metadata_json = ? WHERE entry_id = ?", updates)
+        if res["status"] != "unchanged":
+            with self._conn() as conn:
+                self._audit(conn, t["team_id"], user, "handoff", f"{res['status']} {res['session_id']}")
+        return t, {**res, "name": str(prov.get("session_name") or res["session_id"])}
+
+    def _handoff_rows(self, team_id: str) -> list[dict[str, Any]]:
+        """The team's shared handoffs, newest first, with who shared each."""
+        backend = self.backend(team_id)
+        with contextlib.closing(backend._get_conn()) as conn:
+            rows = conn.execute("SELECT session_id, name, timestamp, agent, external_id FROM sessions "
+                                "ORDER BY timestamp DESC").fetchall()
+        out = []
+        for r in rows:
+            sharer = (r["external_id"] or "").split(":", 1)[-1].rsplit(":", 1)[0]  # "shared:<user>:<session>"
+            out.append({"session_id": r["session_id"], "name": r["name"] or "", "saved": r["timestamp"] or 0.0,
+                        "agent": r["agent"] or "", "shared_by": sharer})
+        return out
+
+    def handoffs(self, user: str, team: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        t = self._require(user, team)
+        return t, self._handoff_rows(t["team_id"])
+
+    def resume_handoff(self, user: str, team: str, query: str = "") -> str:
+        """A teammate's shared handoff to continue from: the one with id *query*, else the best
+        match for it, else the newest. Any member."""
+        from cognicore.memory.context_preservation import resume_session
+
+        t = self._require(user, team)
+        shared = {h["session_id"]: h for h in self._handoff_rows(t["team_id"])}
+        if not shared:
+            return f"No handoffs shared with {t['name']} yet."
+        query = (query or "").strip()
+        session_id = query if SESSION_ID.fullmatch(query) else None
+        if session_id and session_id not in shared:
+            raise TeamError(f"No handoff {session_id} in {t['name']}.")
+        backend = self.backend(t["team_id"])
+        picked = resume_session(backend, query=None if session_id else query or None, session_id=session_id,
+                                last_n_sessions=1, section="provenance")
+        try:
+            primary = shared.get(json.loads(picked)["session_id"])
+        except (ValueError, KeyError, TypeError):
+            primary = None
+        brief = resume_session(backend, query=None if session_id else query or None, session_id=session_id)
+        if primary is None:
+            return f"Team {t['name']}:\n{brief}"
+        names = self.display_names(t["team_id"])
+        who = names.get(primary["shared_by"], primary["shared_by"])
+        return (f"Team {t['name']}: handoff {primary['session_id']} shared by {who}"
+                f"{' from ' + primary['agent'] if primary['agent'] else ''}\n{brief}")
+
+    def unshare_handoff(self, user: str, team: str, session_id: str) -> str:
+        """Remove a shared handoff from the team: owners any, editors only those they shared."""
+        t = self._require(user, team, "owner", "editor")
+        session_id = (session_id or "").strip()
+        handoff = next((h for h in self._handoff_rows(t["team_id"]) if h["session_id"] == session_id), None)
+        if handoff is None:
+            raise TeamError(f"No handoff {session_id or '(no id given)'} in {t['name']}.")
+        if t["role"] != "owner" and handoff["shared_by"] != user:
+            raise TeamError("Editors can unshare only the handoffs they shared.")
+        backend = self.backend(t["team_id"])
+        with contextlib.closing(backend._get_conn()) as handle, handle as conn:
+            # Its own rows only: statements it linked to that were already in team memory stay.
+            conn.execute("DELETE FROM memory_entries WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM session_memories WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+        with self._conn() as conn:
+            self._audit(conn, t["team_id"], user, "unshare", session_id)
+        return handoff["name"] or session_id
 
     def display_names(self, team_id: str) -> Dict[str, str]:
         with self._conn() as conn:

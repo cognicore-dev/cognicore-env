@@ -97,6 +97,29 @@ def test_team_memory_is_invisible_to_non_members():
     assert "roadmap" in remote.cognicore_recall("roadmap private", _ctx(ALICE))
 
 
+def test_team_handoffs_are_invisible_to_non_members_and_share_only_your_own_sessions():
+    """A non-member gets nothing from a team's handoffs, and sharing a handoff only ever reads
+    the signed-in user's own sessions, whatever session id or topic they name."""
+    out = remote.cognicore_team("create", _ctx(ALICE), name="Alice's team")
+    team_id = out.split("(id ")[1].split(")")[0]
+    saved = json.loads(remote.cognicore_save_session(_ctx(ALICE), goal="Ship the private billing rewrite"))
+    alice_session = saved["session_id"]
+    assert "Shared handoff" in remote.cognicore_team("handoff", _ctx(ALICE), team=team_id)
+    for ref in (team_id, "Alice's team"):
+        for action in ("handoff", "handoffs", "resume", "unshare"):
+            out = remote.cognicore_team(action, _ctx(BOB), team=ref, text=alice_session)
+            assert out == "Error: No team by that name or id among your teams.", (action, out)
+    assert "billing" in remote.cognicore_team("resume", _ctx(ALICE), team=team_id)
+
+    # Bob gets his own team, then names Alice's session: there is nothing of his to share.
+    remote.cognicore_team("create", _ctx(BOB), name="Bob's team")
+    for which in (alice_session, "billing rewrite", ""):
+        out = remote.cognicore_team("handoff", _ctx(BOB), team="Bob's team", text=which)
+        assert out.startswith("Error: No saved session to share"), out
+    assert remote.cognicore_team("handoffs", _ctx(BOB), team="Bob's team") == "No handoffs shared with Bob's team yet."
+    assert "billing" not in remote.cognicore_recall("private billing rewrite", _ctx(BOB))
+
+
 def test_document_upload_link_only_writes_to_its_own_account(monkeypatch):
     """An upload link names one account; it cannot be turned into another account's upload."""
     from fastapi.testclient import TestClient

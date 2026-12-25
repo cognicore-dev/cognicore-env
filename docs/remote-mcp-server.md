@@ -52,6 +52,13 @@ A shared memory that a team's members read and write from any of their AI apps (
 - `cognicore_team_remove`: leave, remove a member (owners), or delete the team with its shared memory, members, invites and log (owners).
 - `cognicore_recall` searches the user's teams too and labels those results with the team and who shared them; personal and team results share one `top_k`, so recall returns no more results than before. `cognicore_forget("team:<team>:<id>")` deletes a team memory (owners any, editors their own).
 - `cognicore_remember`, `cognicore_recall` and `cognicore_forget` keep their signatures and descriptions, so people who do not use teams pay no extra tokens; recall output for them is unchanged.
+- **Session handoffs** (`cognicore_team` actions, no new tools or parameters):
+  - `handoff` copies one of the user's own saved sessions to the team: its goal, state, decisions, open tasks and exact values. Owners and editors can do this. `text` is a session id or topic; without it, the latest session is shared. Secrets are redacted again. Only the project's folder name is kept, never its full path. Sharing the same session again updates the team's copy if the session changed, and does nothing otherwise.
+  - `handoffs` lists the team's handoffs with who shared each.
+  - `resume` returns one for a teammate's agent to continue from, headed with who shared it. Any member can resume. `text` is a handoff id or topic; without it, the newest is returned.
+  - `unshare` removes a handoff. Owners can remove any; editors only their own.
+  - Recall finds a handoff's facts labelled with the team and the sharer.
+  - At most 500 handoffs per team. Each share and unshare is in the audit log.
 
 Roles: owner, editor, viewer. Each team's memory is its own database (`team_<hash>.db`); the registry of teams, members, invites and the audit log is `teams.db`, both under `$COGNICORE_DATA_DIR/remote`. Every operation takes the signed-in user from the request and checks membership; a team the user is not in is reported as not found. Limits: 20 teams created per user, 50 members per team, 20 unused invites per team.
 

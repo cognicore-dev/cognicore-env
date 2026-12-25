@@ -545,8 +545,12 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
                    code: str = "", role: str = "editor", member: str = "", your_name: str = "") -> str:
     """Team memory shared across members' AI apps. action: share (team, text; secrets redacted), create (name),
     invite (team, role: owner|editor|viewer; single-use code, 7 days), join (code), list, members (team),
-    set_role (team, member, role), audit (team). your_name: shown to teammates. Memory search includes your teams."""
-    from cognicore.connectors.teams import TeamError
+    set_role (team, member, role), audit (team). your_name: shown to teammates. Memory search includes your teams.
+    Session handoffs: handoff (team, text: id or topic of your saved session, else the latest; copies its
+    handoff to the team, secrets redacted), handoffs (team), resume (team, text: a handoff's id or topic, else
+    the newest; a teammate's handoff to continue from), unshare (team, text: handoff id)."""
+    from cognicore.connectors.teams import SESSION_ID, TeamError
+    from cognicore.memory.context_preservation import saved_handoff
 
     user = _authenticated_user(ctx)
     if not user:
@@ -554,6 +558,28 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
     teams = _teams()
     action = (action or "").strip().lower()
     try:
+        if action == "handoff":
+            which = text.strip()
+
+            def mine():  # the signed-in user's own session, from their own memory
+                sid = which if SESSION_ID.fullmatch(which) else None
+                return saved_handoff(get_backend(ctx), query=None if sid else which or None, session_id=sid)
+
+            t, res = teams.share_handoff(user, team, mine)
+            if res["status"] == "unchanged":
+                return f"{t['name']} already has the latest version of '{res['name']}' ({res['session_id']})."
+            verb = "Updated" if res["status"] == "updated" else "Shared"
+            return f"{verb} handoff '{res['name']}' with {t['name']} (id {res['session_id']})."
+        if action == "handoffs":
+            t, rows = teams.handoffs(user, team)
+            names = teams.display_names(t["team_id"])
+            return "\n".join(f"{h['session_id']}  {iso_day(h['saved'])}  {h['name']}  "
+                             f"(shared by {names.get(h['shared_by'], h['shared_by'])})"
+                             for h in rows) or f"No handoffs shared with {t['name']} yet."
+        if action == "resume":
+            return teams.resume_handoff(user, team, text)
+        if action == "unshare":
+            return f"Unshared '{teams.unshare_handoff(user, team, text)}'."
         if action == "share":
             if not text.strip():
                 return "Error: give the text to share."
@@ -585,7 +611,8 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
                              for r in rows) or "Empty."
     except TeamError as e:
         return f"Error: {e}"
-    return "Error: action must be share, create, invite, join, list, members, set_role or audit."
+    return ("Error: action must be share, create, invite, join, list, members, set_role, audit, "
+            "handoff, handoffs, resume or unshare.")
 
 
 @_tool("Leave or remove from a team", _DELETE)
