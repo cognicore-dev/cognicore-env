@@ -6,6 +6,7 @@ values were left out. A choice the user reversed was still listed as a decision.
 """
 import hashlib
 import itertools
+import time
 
 import pytest
 
@@ -234,3 +235,32 @@ def test_a_synced_session_keeps_the_plan_whole(tmp_path):
     backend = SQLiteMemoryBackend(str(tmp_path / "mem.db"))
     cp.import_handoff(backend, doc, "claude-code:abc")
     assert detail in cp.resume_session(backend, max_tokens=700).split("Open tasks:")[1]
+
+
+# --- a summary the agent (or the AI compression) supplied -------------------
+
+def _busy_chat():
+    return [user(f"Note {i}: the kiosk K-{i} runs release 1.{i}.0 and was checked today.") for i in range(40)]
+
+
+def test_supplied_facts_come_before_extracted_ones():
+    doc = build_handoff(_busy_chat(), "s1", "shop", 0.0, compact=True,
+                        supplied={"key_facts": ["Contact for printers: Meera", "The new printer is in Delhi"]})
+    assert doc["key_facts"][:2] == ["Contact for printers: Meera", "The new printer is in Delhi"]
+
+
+def test_a_short_decision_with_a_reason_is_shown(tmp_path):
+    backend = SQLiteMemoryBackend(str(tmp_path / "mem.db"))
+    doc = build_handoff(_busy_chat(), "s1", "shop", 0.0, compact=True, supplied={
+        "goal": "Print orders", "decisions": [{"what": "Queue with FIFO_ONLY", "why": "the kitchen cooks in order"}]})
+    cp.import_handoff(backend, doc, "claude-code:abc")
+    out = cp.resume_session(backend, max_tokens=700)
+    assert "FIFO_ONLY" in out.split("Decisions:")[1].split("Facts:")[0]
+
+
+def test_repeated_opening_words_are_matched_quickly():
+    from cognicore.memory.handoff import _REQUEST
+    for opening in ("quick experiment: ", "ok, ", "please ", "now then "):
+        start = time.perf_counter()
+        assert not _REQUEST.match(opening * 2000 + "!")
+        assert time.perf_counter() - start < 1

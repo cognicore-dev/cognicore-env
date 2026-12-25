@@ -314,7 +314,7 @@ _ENDS = {"and", "or", "but", "so", "back", "again", "any", "anymore", "anywhere"
 _NEGATED = re.compile(r"\b(?:not|no|never|don'?t|drop\w*|instead\s+of|rather\s+than|without|from)\b", re.I)
 # A request the session itself carried out ("Run the tests"), and an agent's proposal ("I'd retry on 429").
 _REQUEST = re.compile(
-    r"^(?:(?:please|now|then|ok(?:ay)?|also|just|first|quick\s+experiment:?)[,:]?\s+)*(?:run|re-?run|read|look|have\s+a\s+look|"
+    r"^(?:(?:please|now|then|ok(?:ay)?|also|just|first|quick\s+experiment)[,:]?\s+)*(?:run|re-?run|read|look|have\s+a\s+look|"
     r"tell|show|explain|summari[sz]e|recap|try|revert|undo|back\s+out|give|propose|start|go\s+ahead)\b"
     r"|^(?:(?:right|ok(?:ay)?|so)[,.]?\s+)?that's\s+(?:it|all|me)\b|^(?:don'?t|do\s+not)\b.*\byet\b", re.I)
 _PROPOSAL = re.compile(
@@ -750,7 +750,11 @@ def build_handoff(
         older_states = [s for s in states if s not in picked]
         completed = [c for c in completed if c not in picked]
 
+    own = set((supplied or {}).get("key_facts", []))
+
     def rank(s: str) -> Tuple[int, int]:
+        if s in own:
+            return -1, 0  # a summary was written to be read first
         # What the user said first, then the agent's findings; with exact values before without;
         # requests the session carried out and the agent's proposals last. Newest message first:
         # the last instructions and the closing summary say the most about what comes next.
@@ -762,7 +766,6 @@ def build_handoff(
 
     facts = sorted(older_states + facts, key=rank)  # stable: one message's sentences keep their order
     # Agent-supplied facts are always kept; only the extracted ones are capped.
-    own = set((supplied or {}).get("key_facts", []))
     keep = set(_cap_facts([f for f in facts if f not in own]))
     if overflow is not None:
         overflow.extend(f for f in facts if not (f in own or f in keep))

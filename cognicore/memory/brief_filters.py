@@ -186,7 +186,9 @@ _PROMPT_SPEC = re.compile(r"^(?:part|step|phase)\s+\d+\b|^context:\s|^storage:\s
 def real_decision(d: Dict[str, Any]) -> bool:
     """A decision that was made, not a heading, a spec line, a quote piece or the agent's narration."""
     what, why = str(d.get("what") or ""), str(d.get("why") or "")
-    if not what or is_fragment(what) or _PROMPT_SPEC.match(what) or _NARRATION.match(why) \
+    # With a reason, a short decision ("Decimal with ROUND_HALF_UP") is complete: the "." skips the length check.
+    whole = f"{what}." if why and not what.endswith(":") else what
+    if not what or is_fragment(whole) or _PROMPT_SPEC.match(what) or _NARRATION.match(why) \
             or _NARRATION.match(what) or why.strip().lower() in ("none", "null", "n/a"):
         return False
     # Only the noun "decision" made it one: "Every decision records its source", "add decision ...".
