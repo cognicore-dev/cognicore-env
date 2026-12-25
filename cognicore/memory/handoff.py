@@ -558,7 +558,7 @@ def build_handoff(
     by_user = [t for t in tasks if t["task"] in user_tasks]
     by_assistant = [t for t in tasks if t["task"] not in user_tasks]
     keep_user = by_user[-MAX_TASKS:]
-    keep_assistant = by_assistant[len(by_assistant) - (MAX_TASKS - len(keep_user)):] if len(keep_user) < MAX_TASKS else []
+    keep_assistant = by_assistant[max(0, len(by_assistant) - (MAX_TASKS - len(keep_user))):]
     dropped_tasks = by_user[:len(by_user) - len(keep_user)] + by_assistant[:len(by_assistant) - len(keep_assistant)]
     if overflow is not None:
         overflow.extend(d["what"] + (f" (why: {d['why']})" if d["why"] else "") for d in decisions[:-MAX_DECISIONS])

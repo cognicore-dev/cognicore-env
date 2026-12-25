@@ -10,13 +10,14 @@ became open tasks. Now:
 - an assistant's hedges are not tasks;
 - tasks the user stated come before tasks taken from the assistant.
 """
+import hashlib
 import itertools
 
 import pytest
 
 from cognicore.memory import SQLiteMemoryBackend
 from cognicore.memory import context_preservation as cp
-from cognicore.memory.handoff import build_handoff
+from cognicore.memory.handoff import MAX_TASKS, build_handoff
 
 THUMBS = [
     {"role": "user", "content": "The thumbnail job crashes on PNG files with an alpha channel. Fix it."},
@@ -30,6 +31,7 @@ THUMBS = [
     {"role": "assistant", "content": (
         "Understood, nothing is changed for WebP yet. The alpha fix is committed as `4be19c2`.")},
 ]
+LETTERS = str.maketrans("0123456789", "ghijklmnop")
 PLAN_VALUES = ("WEBP_QUALITY = 82", "thumbs/settings.py", "THUMBS_WEBP_QUALITY", "E_WEBP_FALLBACK")
 
 
@@ -194,3 +196,19 @@ def test_the_users_task_wins_over_the_assistants_guess_in_the_brief(backend):
     tasks = _open_tasks_section(brief)
     assert "X-Feed-Signature" in tasks
     assert "commonly" not in tasks
+
+
+@pytest.mark.parametrize("by_user, by_assistant", [(0, 1), (0, MAX_TASKS - 5), (2, MAX_TASKS - 5), (0, MAX_TASKS), (3, MAX_TASKS + 4)])
+def test_tasks_are_dropped_only_above_the_cap(by_user, by_assistant):
+    # Distinct wording: near-identical statements are merged as duplicates before the cap.
+    def words(i):
+        return " ".join(hashlib.sha256(f"{i}-{n}".encode()).hexdigest()[:8].translate(LETTERS) for n in range(6))
+
+    mine = [f"Next session we add {words(i)}." for i in range(by_user)]
+    theirs = [f"Next step: rotate {words(100 + i)}." for i in range(by_assistant)]
+    overflow = []
+    doc = build_handoff([{"role": "user", "content": m} for m in mine]
+                        + [{"role": "assistant", "content": t} for t in theirs], "s1", "keys", 0.0, overflow=overflow)
+    kept = theirs[-(MAX_TASKS - by_user):]
+    assert _tasks(doc) == mine + kept
+    assert [t for t in theirs if t in overflow] == theirs[:len(theirs) - len(kept)]
