@@ -764,10 +764,37 @@ def test_the_checking_connection_goes_only_to_its_own_thread(tmp_path):
     assert backend.search("kept thread")  # this thread opens a new one
 
 
-def test_connections_read_through_a_memory_map(tmp_path):
+def test_connections_read_through_a_memory_map_only_where_it_pays(tmp_path):
+    """Windows, 64-bit, a local fixed drive: there a read call per page is slow. Elsewhere a disk
+    error under a map would stop the process for a gain of under 0.1 ms."""
+    import os
+    import sys
+
     backend = SQLiteMemoryBackend(str(tmp_path / "m.db"))
+    expected = sb.MMAP_BYTES if os.name == "nt" and sys.maxsize > 2**32 else 0
     with backend._get_conn() as conn:
-        assert conn.execute("PRAGMA mmap_size").fetchone()[0] == sb.MMAP_BYTES
+        assert conn.execute("PRAGMA mmap_size").fetchone()[0] == expected
+    assert sb._mmap_bytes(r"\\fileserver\share\memories.db") == 0  # a network share, on any system
+
+
+def test_an_unused_checking_connection_is_closed_so_the_file_is_not_held_open(tmp_path, monkeypatch):
+    import gc
+    import time
+
+    monkeypatch.setattr(sb, "FIRST_CONN_SECONDS", 0.05)
+    path = tmp_path / "idle.db"
+    SQLiteMemoryBackend(str(path)).store(MemoryEntry(text="made long before its first query", category="general"))
+    gc.collect()
+    idle = SQLiteMemoryBackend(str(path))
+    first = idle._first_conn[0]
+    deadline = time.monotonic() + 5
+    while "_first_conn" in idle.__dict__ and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert "_first_conn" not in idle.__dict__
+    with pytest.raises(sb.sqlite3.ProgrammingError):
+        first.execute("SELECT 1")  # closed
+    path.unlink()  # nothing holds the file, even on Windows, while the backend lives on
+    assert not path.exists()
 
 
 def test_vacuum_leaves_no_deleted_text_in_the_file_while_another_connection_maps_it(tmp_path):
@@ -787,3 +814,66 @@ def test_vacuum_leaves_no_deleted_text_in_the_file_while_another_connection_maps
     assert b"secret plan" not in path.read_bytes()
     assert [r[0] for r in reader.execute("SELECT text FROM memory_entries")] == ["the one note that stays"]
     reader.close()
+
+
+class _SmallWindowProvider(HashedProvider):
+    max_tokens = 24  # characters around the window: the text-size shortcut decides often
+
+
+def test_reading_text_only_where_needed_ranks_exactly_as_reading_every_candidate(tmp_path, monkeypatch):
+    """Search skips the text of memories whose stored size shows they fit the window and that no
+    keyword matched; results must equal reading every candidate's text. Sizes are bytes, so text
+    with accents or CJK (more bytes than characters) is read, never guessed."""
+    import random
+
+    rng = random.Random(5)
+    words = ["deploy", "token", "café", "naïve", "東京", "release", "port", "9000", "ENG-4127", "staging", "notes"]
+    backend = SQLiteMemoryBackend(str(tmp_path / "s.db"), provider=_SmallWindowProvider())
+    entries = []
+    for i in range(240):
+        text = " ".join(rng.choice(words) for _ in range(rng.randint(1, 9)))
+        if i % 17 == 0:
+            entries.append(MemoryEntry(text="", action=text, category="general"))  # action only
+        else:
+            entries.append(MemoryEntry(text=text, category="general"))
+    backend.store_many(entries)
+    questions = ["deploy token", "café staging", "東京 release", "port 9000", "ENG-4127 notes", "naïve", "zzz"]
+    fast = [[(r.entry.entry_id, r.score) for r in backend.search(q, top_k=8)] for q in questions]
+    monkeypatch.setattr(sb._Similarity, "within", lambda self, ids, limit: set())  # read every text
+    every = [[(r.entry.entry_id, r.score) for r in backend.search(q, top_k=8)] for q in questions]
+    assert fast == every and any(fast)
+
+
+def test_editing_a_memory_text_in_place_refreshes_its_cached_size(tmp_path):
+    from contextlib import closing
+
+    backend = SQLiteMemoryBackend(str(tmp_path / "e.db"), provider=_SmallWindowProvider())
+    entry_id = int(backend.store(MemoryEntry(text="short deploy note", category="general")))
+    backend.search("deploy")  # caches the vectors with the text size
+    with closing(sb.sqlite3.connect(tmp_path / "e.db")) as conn, conn:  # another program edits it
+        conn.execute("UPDATE memory_entries SET text = ? WHERE entry_id = ?",
+                     ("a deploy note now far longer than the model window " * 3, entry_id))
+    cached = sb._cache_get(next(k for k in sb._vector_cache if k[0] == backend._resolved_path()))
+    backend.search("deploy")
+    refreshed = sb._cache_get(next(k for k in sb._vector_cache if k[0] == backend._resolved_path()))
+    assert refreshed[0] != cached[0]  # the edit counted as a change
+    assert int(refreshed[4][list(refreshed[2]).index(entry_id)]) > _SmallWindowProvider.max_tokens
+
+
+def test_databases_from_before_text_edits_counted_get_the_new_triggers(tmp_path):
+    from contextlib import closing
+
+    path = tmp_path / "old.db"
+    SQLiteMemoryBackend(str(path))
+    old_columns = "embedding_vec, embedding_json, state, category, scope, scope_id"
+    with closing(sb.sqlite3.connect(path)) as conn, conn:
+        conn.execute("DROP TRIGGER memory_vectors_au")
+        conn.execute("DROP TRIGGER memory_vector_log_au")
+        conn.execute(f"CREATE TRIGGER memory_vectors_au AFTER UPDATE OF {old_columns} ON memory_entries {sb._BUMP}")
+        conn.execute(f"CREATE TRIGGER memory_vector_log_au AFTER UPDATE OF {old_columns} ON memory_entries "
+                     "BEGIN INSERT INTO memory_vector_changes (entry_id) VALUES (new.entry_id); END")
+    SQLiteMemoryBackend(str(path))
+    with closing(sb.sqlite3.connect(path)) as conn:
+        sqls = [r[0] for r in conn.execute("SELECT sql FROM sqlite_master WHERE name IN "
+                                           "('memory_vectors_au', 'memory_vector_log_au')")]
+    assert len(sqls) == 2 and all(sb._VECTOR_UPDATES in sql for sql in sqls)

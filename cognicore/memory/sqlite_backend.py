@@ -8,9 +8,11 @@ import queue
 import re
 import sqlite3
 import struct
+import sys
 import threading
 import time
-from collections import Counter, OrderedDict, defaultdict
+import weakref
+from collections import Counter, OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from itertools import islice
@@ -181,40 +183,44 @@ def _dot_all(blobs: List[bytes], query_vec: List[float]) -> List[float]:
     return result
 
 
-def _sorted_matrix(ids: list[int], blobs: list[bytes], dim: int) -> tuple:
-    """(int64 ids ascending, float32 matrix with a row per id) from stored float16/float32 vectors."""
+def _sorted_matrix(ids: list[int], blobs: list[bytes], dim: int, sizes: list[int] | None = None) -> tuple:
+    """(int64 ids ascending, float32 matrix with a row per id, int64 text sizes) from stored
+    float16/float32 vectors and the rows' text sizes in bytes (see TEXT_BYTES)."""
     matrix = _np.zeros((len(blobs), dim), dtype=_np.float32)
     for width, dtype in ((2, _np.float16), (4, _np.float32)):
         rows = [i for i, b in enumerate(blobs) if len(b) == dim * width]
         if rows:
             matrix[rows] = _np.frombuffer(b"".join(blobs[i] for i in rows), dtype=dtype).reshape(len(rows), dim)
     ids_arr = _np.asarray(ids, dtype=_np.int64)
+    sizes_arr = _np.asarray(sizes if sizes is not None else [-1] * len(ids), dtype=_np.int64)
     if len(ids_arr) > 1 and not (ids_arr[1:] > ids_arr[:-1]).all():
         order = _np.argsort(ids_arr, kind="stable")
-        ids_arr, matrix = ids_arr[order], matrix[order]
-    return ids_arr, matrix
+        ids_arr, matrix, sizes_arr = ids_arr[order], matrix[order], sizes_arr[order]
+    return ids_arr, matrix, sizes_arr
 
 
-def _merge_rows(ids, matrix, changed: list[int], new_ids, new_matrix) -> tuple:
-    """The cached (ids, matrix) with the *changed* rows replaced by (new_ids, new_matrix): rows not
+def _merge_rows(ids, matrix, sizes, changed: list[int], new_ids, new_matrix, new_sizes) -> tuple:
+    """The cached (ids, matrix, sizes) with the *changed* rows replaced by the new ones: rows not
     in new_ids are dropped (deleted, archived, filtered out). Arrays are never changed in place, as
     other searches may be reading them; nothing is copied when no vector changed (as when a search
     re-reads a vector it just wrote), and new rows at the end cost one copy."""
     changed_arr = _np.asarray(changed, dtype=_np.int64)
     cached = _np.isin(new_ids, ids)
     at = _np.searchsorted(ids, new_ids[cached])
-    differs = not (matrix[at] == new_matrix[cached]).all()
+    differs = not (matrix[at] == new_matrix[cached]).all() or not (sizes[at] == new_sizes[cached]).all()
     dropped = _np.isin(ids, _np.setdiff1d(changed_arr, new_ids)).any()
     if not differs and not dropped:
-        add_ids, add_matrix = new_ids[~cached], new_matrix[~cached]
-        if not len(add_ids):
-            return ids, matrix
-        if not len(ids) or add_ids[0] > ids[-1]:
-            return _np.concatenate([ids, add_ids]), _np.concatenate([matrix, add_matrix])
+        add = ~cached
+        if not add.any():
+            return ids, matrix, sizes
+        if not len(ids) or new_ids[add][0] > ids[-1]:
+            return (_np.concatenate([ids, new_ids[add]]), _np.concatenate([matrix, new_matrix[add]]),
+                    _np.concatenate([sizes, new_sizes[add]]))
     keep = ~_np.isin(ids, changed_arr)  # every changed row is dropped, and the current ones added back
     all_ids = _np.concatenate([ids[keep], new_ids])
     order = _np.argsort(all_ids, kind="stable")
-    return all_ids[order], _np.concatenate([matrix[keep], new_matrix])[order]
+    return (all_ids[order], _np.concatenate([matrix[keep], new_matrix])[order],
+            _np.concatenate([sizes[keep], new_sizes])[order])
 
 
 # Search scores every stored vector. Reading them out of SQLite each time cost about 60 ms at
@@ -229,7 +235,15 @@ VECTOR_CACHE_IDLE = 300.0
 # behind, or more than VECTOR_PATCH_MAX changes behind, is reloaded whole.
 VECTOR_CHANGES_KEPT = 4096
 VECTOR_PATCH_MAX = 512
-_vector_cache: "OrderedDict[tuple, tuple]" = OrderedDict()  # key -> (version, seq, ids, matrix, last used)
+# Columns whose change marks a row changed for the vector cache (fixed names, not user input). Text
+# and action count because the cache keeps each row's text size.
+_VECTOR_UPDATES = "embedding_vec, embedding_json, state, category, scope, scope_id, text, action"
+_BUMP = "BEGIN UPDATE memory_vector_version SET n = n + 1 WHERE id = 1; END"
+# Each matrix row also keeps its memory's text size in bytes (TEXT_BYTES), an upper bound on its
+# characters: a memory no longer than the model window in bytes fits it, so search reads the text
+# only of keyword matches and of longer memories (reading 100 candidates' text was 1.4 ms a call).
+TEXT_BYTES = "length(CAST(coalesce(nullif(m.text, ''), m.action, '') AS BLOB))"
+_vector_cache: "OrderedDict[tuple, tuple]" = OrderedDict()  # key -> (version, seq, ids, matrix, sizes, last used)
 _vector_cache_lock = threading.Lock()
 _vector_reaper: threading.Thread | None = None
 
@@ -243,9 +257,10 @@ class _Similarity:
     makes Python floats only for those asked for.
     """
 
-    def __init__(self, ids, scores):
+    def __init__(self, ids, scores, sizes=None):
         self.ids = ids  # int64, in row order
         self.scores = scores  # float32
+        self.sizes = sizes  # int64 text sizes in bytes (-1: unknown), or None
         self._sorted: bool | None = None
         self._where: dict[int, int] | None = None  # id -> row, only if ids are out of order
 
@@ -289,6 +304,19 @@ class _Similarity:
         found = self.ids[at] == wanted
         return dict(zip(wanted[found].tolist(), self.scores[at[found]].tolist()))
 
+    def within(self, entry_ids, limit: int) -> set:
+        """The given ids whose text is known to be at most *limit* bytes."""
+        wanted = _np.fromiter(entry_ids, dtype=_np.int64)
+        if self.sizes is None or not len(wanted) or not len(self.ids):
+            return set()
+        if self._sorted is None:
+            self._sorted = bool(len(self.ids) < 2 or (self.ids[1:] > self.ids[:-1]).all())
+        if not self._sorted:
+            return set()
+        at = _np.minimum(_np.searchsorted(self.ids, wanted), len(self.ids) - 1)
+        ok = (self.ids[at] == wanted) & (self.sizes[at] >= 0) & (self.sizes[at] <= limit)
+        return set(wanted[ok].tolist())
+
 
 def _similar_subset(similarity, entry_ids) -> dict[int, float]:
     if isinstance(similarity, _Similarity):
@@ -316,23 +344,23 @@ def _top_similar(similarity, n: int) -> list[int]:
 
 
 def _cache_get(key):
-    """(version, seq, ids, matrix) cached for *key*, whatever its version, or None."""
+    """(version, seq, ids, matrix, sizes) cached for *key*, whatever its version, or None."""
     with _vector_cache_lock:
         hit = _vector_cache.get(key)
         if hit is None:
             return None
-        _vector_cache[key] = (*hit[:4], time.monotonic())
+        _vector_cache[key] = (*hit[:5], time.monotonic())
         _vector_cache.move_to_end(key)
-        return hit[:4]
+        return hit[:5]
 
 
-def _cache_put(key, version, seq, ids, matrix) -> None:
+def _cache_put(key, version, seq, ids, matrix, sizes) -> None:
     global _vector_reaper
     limit = VECTOR_CACHE_MB * 2**20
     if matrix.nbytes > limit:
         return
     with _vector_cache_lock:
-        _vector_cache[key] = (version, seq, ids, matrix, time.monotonic())
+        _vector_cache[key] = (version, seq, ids, matrix, sizes, time.monotonic())
         _vector_cache.move_to_end(key)
         while sum(v[3].nbytes for v in _vector_cache.values()) > limit:
             _vector_cache.popitem(last=False)
@@ -346,7 +374,7 @@ def _reap_vectors() -> None:
         time.sleep(min(VECTOR_CACHE_IDLE, 30.0))
         with _vector_cache_lock:
             now = time.monotonic()
-            for key in [k for k, v in _vector_cache.items() if now - v[4] >= VECTOR_CACHE_IDLE]:
+            for key in [k for k, v in _vector_cache.items() if now - v[5] >= VECTOR_CACHE_IDLE]:
                 del _vector_cache[key]
             if not _vector_cache:
                 return
@@ -428,12 +456,76 @@ def wait_for_embeddings() -> None:
 # version). A few hundred bytes each; the oldest are forgotten past SCHEMA_READY_KEPT.
 SCHEMA_READY_KEPT = 4096
 
-# Connections read the database through a memory map of its file (up to MMAP_BYTES of it): a page
-# comes straight from the system's file cache instead of one read call per page. The MCP servers
-# open a connection per tool call, and each starts with an empty page cache; on Windows reading
-# the 100 candidates of a search took 1.24 ms without the map and 0.70 ms with it. Writes still
-# go through the file. Address space only: the pages are the file cache's, not this process's.
+# On Windows, connections read the database through a memory map of its file (up to MMAP_BYTES of
+# it): a page comes straight from the system's file cache instead of one read call per page. The
+# MCP servers open a connection per tool call, and each starts with an empty page cache; reading
+# the 100 candidates of a search took 1.24 ms without the map and 0.70 ms with it. On Linux a read
+# call is cheap (0.48 against 0.40 ms), and a disk error under a map stops the process instead of
+# failing the query, so it is used only where it pays: Windows, 64-bit (a 256 MB view per
+# connection), a database on a local fixed drive (not a network share). Writes go through the file.
 MMAP_BYTES = 256 << 20
+_mmap_drives: dict = {}  # drive -> whether it is local and fixed
+
+
+def _mmap_bytes(path: str) -> int:
+    """The mmap_size for a database at *path* (absolute): MMAP_BYTES where the map pays, else 0."""
+    if os.name != "nt" or sys.maxsize <= 2**32:
+        return 0
+    drive = os.path.splitdrive(path)[0]
+    known = _mmap_drives.get(drive)
+    if known is None:
+        known = False
+        if len(drive) == 2 and drive[1] == ":":  # a drive letter; UNC shares are remote
+            try:
+                import ctypes
+
+                known = ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == 3  # DRIVE_FIXED
+            except (AttributeError, OSError):
+                known = False
+        _mmap_drives[drive] = known
+    return MMAP_BYTES if known else 0
+
+
+# The connection kept from a reopened database's table check (see _schema_known) is closed if the
+# backend has not used it after FIRST_CONN_SECONDS, so a backend made long before its first query
+# does not hold the file open meanwhile (on Windows an open file cannot be deleted or replaced).
+# One thread closes them; it sleeps while there are none.
+FIRST_CONN_SECONDS = 1.0
+_first_conns: "deque[tuple[float, weakref.ref]]" = deque()
+_first_conns_cv = threading.Condition()
+_first_conns_thread: threading.Thread | None = None
+
+
+def _close_unused_first_conns() -> None:
+    while True:
+        with _first_conns_cv:
+            while not _first_conns:
+                _first_conns_cv.wait()
+            due, ref = _first_conns[0]
+            delay = due - time.monotonic()
+            if delay > 0:
+                _first_conns_cv.wait(delay)
+                continue
+            _first_conns.popleft()
+        backend = ref()
+        first = backend.__dict__.pop("_first_conn", None) if backend is not None else None
+        if first is not None:  # popped here, so the backend can no longer hand it out
+            first[0].close()
+        del backend
+
+
+def _keep_first_conn(backend, conn) -> None:
+    global _first_conns_thread
+    backend._first_conn = (conn, threading.get_ident())
+    with _first_conns_cv:
+        _first_conns.append((time.monotonic() + FIRST_CONN_SECONDS, weakref.ref(backend)))
+        if _first_conns_thread is None or not _first_conns_thread.is_alive():
+            _first_conns_thread = threading.Thread(target=_close_unused_first_conns,
+                                                   name="cognicore-idle-conn", daemon=True)
+            _first_conns_thread.start()
+        _first_conns_cv.notify()
+
+
 _schema_ready: "OrderedDict[tuple, tuple]" = OrderedDict()
 _schema_ready_lock = threading.Lock()
 
@@ -489,7 +581,8 @@ class SQLiteMemoryBackend(MemoryBackend):
 
         The connection that checked is kept for this backend's first query on the same thread: an
         MCP tool call then opens one connection instead of two, and SQLite reads the schema once
-        (0.85 ms a connection on Windows). It is closed when the backend is."""
+        (0.85 ms a connection on Windows, 0.34 ms on Linux). It is closed when the backend is, or
+        after FIRST_CONN_SECONDS if no query came."""
         known = _schema_ready.get(self._schema_key())
         if known is None:
             return False
@@ -498,7 +591,7 @@ class SQLiteMemoryBackend(MemoryBackend):
             conn.close()
             return False
         if type(self)._get_conn is SQLiteMemoryBackend._get_conn:  # a subclass opens its own kind
-            self._first_conn = (conn, threading.get_ident())
+            _keep_first_conn(self, conn)
         else:
             conn.close()
         return True
@@ -528,7 +621,9 @@ class SQLiteMemoryBackend(MemoryBackend):
     def _connect(self, **options):
         conn = sqlite3.connect(self.db_path, **options)
         conn.row_factory = sqlite3.Row
-        conn.execute(f"PRAGMA mmap_size = {MMAP_BYTES}")  # nosec B608 - an integer constant
+        mapped = _mmap_bytes(self._resolved_path())
+        if mapped:
+            conn.execute(f"PRAGMA mmap_size = {mapped}")  # nosec B608 - an integer constant, not user input
         return conn
 
     def _get_conn(self):
@@ -621,11 +716,10 @@ class SQLiteMemoryBackend(MemoryBackend):
         conn.execute("CREATE TABLE IF NOT EXISTS memory_vector_version "
                      "(id INTEGER PRIMARY KEY CHECK (id = 1), token TEXT NOT NULL, n INTEGER NOT NULL)")
         conn.execute("INSERT OR IGNORE INTO memory_vector_version VALUES (1, lower(hex(randomblob(8))), 0)")
-        bump = "BEGIN UPDATE memory_vector_version SET n = n + 1 WHERE id = 1; END"
-        conn.execute(f"CREATE TRIGGER IF NOT EXISTS memory_vectors_ai AFTER INSERT ON memory_entries {bump}")
-        conn.execute(f"CREATE TRIGGER IF NOT EXISTS memory_vectors_ad AFTER DELETE ON memory_entries {bump}")
-        conn.execute("CREATE TRIGGER IF NOT EXISTS memory_vectors_au AFTER UPDATE OF embedding_vec, embedding_json, "
-                     f"state, category, scope, scope_id ON memory_entries {bump}")
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS memory_vectors_ai AFTER INSERT ON memory_entries {_BUMP}")
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS memory_vectors_ad AFTER DELETE ON memory_entries {_BUMP}")
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS memory_vectors_au AFTER UPDATE OF {_VECTOR_UPDATES} "
+                     f"ON memory_entries {_BUMP}")
 
     @staticmethod
     def _init_vector_changes(conn) -> None:
@@ -640,8 +734,17 @@ class SQLiteMemoryBackend(MemoryBackend):
                      f"BEGIN {log} (new.entry_id); END")
         conn.execute(f"CREATE TRIGGER IF NOT EXISTS memory_vector_log_ad AFTER DELETE ON memory_entries "
                      f"BEGIN {log} (old.entry_id); END")
-        conn.execute("CREATE TRIGGER IF NOT EXISTS memory_vector_log_au AFTER UPDATE OF embedding_vec, embedding_json, "
-                     f"state, category, scope, scope_id ON memory_entries BEGIN {log} (new.entry_id); END")
+        # Databases made before text and action counted get both update triggers replaced together.
+        old = [name for name, sql in conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
+            "AND name IN ('memory_vectors_au', 'memory_vector_log_au')") if _VECTOR_UPDATES not in (sql or "")]
+        if old:
+            conn.execute("DROP TRIGGER IF EXISTS memory_vectors_au")
+            conn.execute("DROP TRIGGER IF EXISTS memory_vector_log_au")
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS memory_vectors_au AFTER UPDATE OF {_VECTOR_UPDATES} "
+                     f"ON memory_entries {_BUMP}")
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS memory_vector_log_au AFTER UPDATE OF {_VECTOR_UPDATES} "
+                     f"ON memory_entries BEGIN {log} (new.entry_id); END")
         # The newest row is never deleted, so seq keeps counting up. VECTOR_CHANGES_KEPT is a
         # fixed number (no user input) in this statement.
         conn.execute("CREATE TRIGGER IF NOT EXISTS memory_vector_log_trim AFTER INSERT ON memory_vector_changes "
@@ -1033,7 +1136,8 @@ class SQLiteMemoryBackend(MemoryBackend):
         """
         pool = max(CANDIDATE_POOL, top_k * 10)
         where, params = self._filter_clause(category, scope, scope_id)
-        keyword = self._keyword_scores(conn, query, pool, where, params, metadata_filters)
+        stored: dict = {}  # entry_id -> (text, action), as far as read
+        keyword = self._keyword_scores(conn, query, pool, where, params, metadata_filters, texts=stored)
         if callable(query_vec):
             query_vec = query_vec()
         if not query_vec:
@@ -1042,13 +1146,17 @@ class SQLiteMemoryBackend(MemoryBackend):
 
         candidates = set(keyword)
         candidates.update(_top_similar(similarity, pool))
+        window = int(getattr(self.provider, "max_tokens", None) or MEANING_WINDOW)
+        # Text is read for keyword matches (coverage) and for memories that may not fit the window.
+        short = (similarity.within(candidates, window) - keyword.keys()
+                 if keyword and isinstance(similarity, _Similarity) else set())
         similarity = _similar_subset(similarity, candidates)  # only the candidates are scored below
         best_keyword = max(keyword.values(), default=0.0) or 1.0
         # A memory longer than the model window is ranked by keywords alone (its vector saw only
         # the start), unless nothing matches the keywords. On LongMemEval, whose memories are
         # chat windows, blending in the truncated vectors lost 9 points of recall.
-        window = int(getattr(self.provider, "max_tokens", None) or MEANING_WINDOW)
-        stored = self._text_and_action(conn, list(candidates)) if keyword else {}
+        if keyword:
+            stored.update(self._text_and_action(conn, [i for i in candidates if i not in short and i not in stored]))
         texts = {entry_id: text or action for entry_id, (text, action) in stored.items()}
         terms = _query_terms(query)
         scores = {}
@@ -1075,9 +1183,11 @@ class SQLiteMemoryBackend(MemoryBackend):
 
         identifiers = self._query_identifiers(query)
         if identifiers:
-            # Memory text only (not the action), as read above when keywords matched.
-            own = ({entry_id: stored[entry_id][0] for entry_id in scores if entry_id in stored} if stored
-                   else self._texts(conn, list(scores)))
+            # Memory text only (not the action): read above for some candidates, here for the rest.
+            own = {entry_id: stored[entry_id][0] for entry_id in scores if entry_id in stored}
+            unread = [entry_id for entry_id in scores if entry_id not in stored]
+            if unread:
+                own.update(self._texts(conn, unread))
             exact = {entry_id for entry_id, text in own.items()
                      if all(ident in text.lower() for ident in identifiers)}
             if exact:
@@ -1148,10 +1258,11 @@ class SQLiteMemoryBackend(MemoryBackend):
         return all(meta.get(k) == v for k, v in metadata_filters.items())
 
     def _keyword_scores(self, conn, query: str, pool: int, where: str, params: List[Any],
-                        metadata_filters: Optional[Dict[str, str]]) -> Dict[int, float]:
+                        metadata_filters: dict[str, str] | None, texts: dict | None = None) -> dict[int, float]:
         """entry_id -> BM25 relevance (higher is better) for the best ``pool`` matches.
 
-        Matches any query word, not all of them, ignoring STOP_WORDS.
+        Matches any query word, not all of them, ignoring STOP_WORDS. With *texts*, the matches'
+        (text, action) are put in it too: the join reads their rows anyway.
         """
         words = _query_terms(query)
         if not words:
@@ -1159,7 +1270,8 @@ class SQLiteMemoryBackend(MemoryBackend):
         # Quoted so FTS5 never parses user text as syntax; prefix-match words of 3+ letters.
         match = " OR ".join(f'"{w}"*' if len(w) > 2 else f'"{w}"' for w in words)
         sql = (
-            "SELECT m.entry_id, m.metadata_json, f.rank FROM memory_fts f "
+            "SELECT m.entry_id, m.metadata_json, f.rank" + (", m.text, m.action" if texts is not None else "")
+            + " FROM memory_fts f "
             "JOIN memory_entries m ON m.entry_id = f.rowid "
             "WHERE memory_fts MATCH ?" + where + " ORDER BY f.rank"
         )  # nosec B608 - `where` is built from fixed column names; values are ? parameters
@@ -1172,9 +1284,11 @@ class SQLiteMemoryBackend(MemoryBackend):
         except sqlite3.Error as e:
             logger.warning(f"FTS5 keyword ranking failed: {e}")
             return {}
-        matches = [row for row in rows if self._metadata_matches(row["metadata_json"], metadata_filters)]
+        matches = [row for row in rows if self._metadata_matches(row["metadata_json"], metadata_filters)][:pool]
+        if texts is not None:
+            texts.update((row["entry_id"], (row["text"] or "", row["action"] or "")) for row in matches)
         # FTS5 rank is BM25 negated (lower is better)
-        return {row["entry_id"]: max(0.0, -row["rank"]) for row in matches[:pool]}
+        return {row["entry_id"]: max(0.0, -row["rank"]) for row in matches}
 
     def _vector_scores(self, conn, query_vec: List[float], where: str, params: List[Any],
                        metadata_filters: Optional[Dict[str, str]]) -> Dict[int, float]:
@@ -1197,20 +1311,23 @@ class SQLiteMemoryBackend(MemoryBackend):
                 if cached is not None and cached[0] != version:
                     cached = self._patch_vectors(conn, key, cached, version, seq, where, params, dim)
                 if cached is not None and cached[0] == version:
-                    return _Similarity(cached[2], cached[3] @ _np.asarray(query_vec, dtype=_np.float32))
+                    return _Similarity(cached[2], cached[3] @ _np.asarray(query_vec, dtype=_np.float32), cached[4])
         sql = (
             "SELECT m.entry_id, m.embedding_vec, "
-            "CASE WHEN m.embedding_vec IS NULL THEN m.embedding_json END AS legacy_json"
+            "CASE WHEN m.embedding_vec IS NULL THEN m.embedding_json END AS legacy_json, "
+            + TEXT_BYTES + " AS text_bytes"
             + (", m.metadata_json" if metadata_filters else "")
             + " FROM memory_entries m WHERE 1=1" + where
         )  # nosec B608 - fixed column names only; values are ? parameters
         ids: List[int] = []
         blobs: List[bytes] = []
+        sizes: dict[int, int] = {}
         converted: List[tuple] = []
         missing: List[int] = []
         for row in conn.execute(sql, params):
             if metadata_filters and not self._metadata_matches(row["metadata_json"], metadata_filters):
                 continue
+            sizes[row["entry_id"]] = row["text_bytes"]
             blob = row["embedding_vec"]
             if blob is None and row["legacy_json"]:
                 try:
@@ -1235,11 +1352,11 @@ class SQLiteMemoryBackend(MemoryBackend):
         if key is not None and not converted and len(embedded) == len(missing):
             # Every row has a current vector: keep them as one matrix for the next searches. The
             # vectors just embedded were written after `version`; the next search re-reads them.
-            ids_arr, matrix = _sorted_matrix(ids, blobs, dim)
-            _cache_put(key, version, seq, ids_arr, matrix)
+            ids_arr, matrix, sizes_arr = _sorted_matrix(ids, blobs, dim, [sizes[i] for i in ids])
+            _cache_put(key, version, seq, ids_arr, matrix, sizes_arr)
             if not ids:
                 return {}
-            return _Similarity(ids_arr, matrix @ _np.asarray(query_vec, dtype=_np.float32))
+            return _Similarity(ids_arr, matrix @ _np.asarray(query_vec, dtype=_np.float32), sizes_arr)
         if not ids:
             return {}
         return dict(zip(ids, _dot_all(blobs, query_vec)))
@@ -1259,7 +1376,7 @@ class SQLiteMemoryBackend(MemoryBackend):
     def _patch_vectors(self, conn, key, cached, version, seq, where: str, params: list[Any], dim: int):
         """The cached (version, seq, ids, matrix) brought up to *version* by re-reading only the
         rows logged as changed since it was made, or None when it has to be reloaded whole."""
-        old_version, old_seq, ids, matrix = cached
+        old_version, old_seq, ids, matrix, sizes = cached
         if old_version[0] != version[0] or old_seq > seq or version[1] - old_version[1] > VECTOR_PATCH_MAX:
             return None
         changed = [row[0] for row in conn.execute(
@@ -1269,15 +1386,17 @@ class SQLiteMemoryBackend(MemoryBackend):
         changed = sorted(set(changed))
         marks = ",".join("?" * len(changed))  # placeholder count only; ids are parameters
         sql = (
-            "SELECT m.entry_id, m.embedding_vec, m.embedding_vec IS NULL AND m.embedding_json IS NOT NULL "
-            f"FROM memory_entries m WHERE m.entry_id IN ({marks})" + where
+            "SELECT m.entry_id, m.embedding_vec, m.embedding_vec IS NULL AND m.embedding_json IS NOT NULL, "
+            + TEXT_BYTES + f" FROM memory_entries m WHERE m.entry_id IN ({marks})" + where
         )  # nosec B608 - fixed column names only; values are ? parameters
         new_ids: list[int] = []
         new_blobs: list[bytes] = []
+        new_sizes: dict[int, int] = {}
         missing: list[int] = []
-        for entry_id, blob, legacy in conn.execute(sql, [*changed, *params]):
+        for entry_id, blob, legacy, text_bytes in conn.execute(sql, [*changed, *params]):
             if legacy:
                 return None  # converted on the full read
+            new_sizes[entry_id] = text_bytes
             if _blob_fits(blob, dim):
                 new_ids.append(entry_id)
                 new_blobs.append(blob)
@@ -1292,9 +1411,10 @@ class SQLiteMemoryBackend(MemoryBackend):
             for entry_id, blob in embedded:
                 new_ids.append(entry_id)
                 new_blobs.append(blob)
-        ids, matrix = _merge_rows(ids, matrix, changed, *_sorted_matrix(new_ids, new_blobs, dim))
-        _cache_put(key, version, seq, ids, matrix)
-        return version, seq, ids, matrix
+        ids, matrix, sizes = _merge_rows(ids, matrix, sizes, changed,
+                                         *_sorted_matrix(new_ids, new_blobs, dim, [new_sizes[i] for i in new_ids]))
+        _cache_put(key, version, seq, ids, matrix, sizes)
+        return version, seq, ids, matrix, sizes
 
     def _without_vector(self, conn, entry_ids: list[int]) -> list[int]:
         """The given rows that still have no vector of the provider's size. A search right after
