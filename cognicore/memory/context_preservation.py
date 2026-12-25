@@ -397,6 +397,8 @@ MIN_RESUME_TOKENS = {"text": 120, "json": 200}
 # Most open tasks a budgeted brief shows, so decisions still fit after them; the
 # rest are counted in the "more" pointer and fetched with section="open_tasks".
 BRIEF_TASK_LIMIT = 10
+# "Done" comes before the open tasks, so a long list must not use up their space.
+BRIEF_DONE_LIMIT = 6
 
 
 def _summary_text(session_name: str, timestamp: float, handoff: Dict[str, Any], facts_stored: int) -> str:
@@ -1096,7 +1098,8 @@ def resume_session(
         done = _done_text(newer)
         reported = [c for d in newer + [doc] for c in d.get("completed") or []]
         return [t for t in doc.get("open_tasks", [])
-                if t.get("status") == "open" and not is_misread_task(t["task"]) and not is_fragment(t["task"])
+                if t.get("status") == "open"
+                and (t.get("planned") or not (is_misread_task(t["task"]) or is_fragment(t["task"])))
                 and not _finished_later(t["task"], done) and not bf.done_by(t["task"], reported)]
 
     goal = primary.get("goal", "")
@@ -1166,7 +1169,7 @@ def resume_session(
 
     cost = json_cost if fmt == "json" else text_cost
     fixed = TokenBudget.estimate_tokens(render({}, {})) + 30
-    limits = None if section else {"open_tasks": BRIEF_TASK_LIMIT}
+    limits = None if section else {"open_tasks": BRIEF_TASK_LIMIT, "completed": BRIEF_DONE_LIMIT}
 
     included, omitted = select_for_budget(sections, budget, cost, fixed, limits)
     if not section:

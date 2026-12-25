@@ -292,6 +292,34 @@ _HEDGE = re.compile(
     r"\b(?:i'?d|we'?d|you'?d|it'?d|would|may|might|could|possibly|probably|perhaps)\s+(?:also\s+|still\s+|first\s+)?"
     r"(?:need|have|want)\s+to\b"
     r"|\bi\s+(?:need|have)\s+to\s+(?:know|confirm|check\s+with\s+you|ask)\b", re.I)
+# A user stating a decision or a limit: "One more decision: X", "Change of plan: X", "Don't switch to
+# integers", "never use floats", "We're not doing the rebuild". Not "don't change anything yet" (about
+# this session), "I don't know" or "they never ..." (no instruction).
+_USER_DECISION = re.compile(
+    r"^(?:(?:one|and)\s+)?(?:(?:more|another|last|final|other)\s+)?(?:decision|change\s+of\s+plans?)\s*:"
+    r"|(?:^|[,;:]\s*|\b(?:and|so|but|please)\s+)(?:please\s+)?(?:don'?t|do\s+not|never)\s+(?:ever\s+)?"
+    r"(?!(?:forget|worry|know|think|see|mind|remember|need|want|have|care|bother|hesitate|understand|get|"
+    r"be|look|agree)\b)[a-z]+\b"
+    r"|\bwe(?:'re|\s+are)\s+not\s+(?:doing|using|going\s+(?:to|with|back)|adding|keeping|switching)\b", re.I)
+_FOR_NOW = re.compile(r"\b(?:yet|for\s+now|right\s+now|until|today|anything)\b", re.I)
+# What a user drops: "drop Redis", "don't bring Redis back", "Postgres instead of MySQL".
+_DROPS = re.compile(
+    r"\b(?:drop(?:ping)?|ditch|scrap|abandon|get\s+rid\s+of|instead\s+of|no\s+longer\s+(?:use|using|doing)|"
+    r"not\s+(?:using|doing|going\s+(?:back\s+to|with))|(?:don'?t|do\s+not|never)\s+(?:bring|use|go\s+back\s+to))\s+"
+    r"(?:the\s+|an?\s+|our\s+|that\s+|this\s+)?([\w.+-]+(?:\s+[\w.+-]+){0,3})", re.I)
+# Words that end the dropped thing; the first group limits it to a place or a case ("don't use Redis in tests").
+_LIMITS = {"in", "for", "on", "when", "if", "unless", "during", "inside", "outside", "as", "at", "with", "until", "yet"}
+_ENDS = {"and", "or", "but", "so", "back", "again", "any", "anymore", "anywhere", "now", "altogether", "completely",
+         "because", "since", "to", "here", "is", "it", "them", "we", "after", "ever"}
+_NEGATED = re.compile(r"\b(?:not|no|never|don'?t|drop\w*|instead\s+of|rather\s+than|without|from)\b", re.I)
+# A request the session itself carried out ("Run the tests"), and an agent's proposal ("I'd retry on 429").
+_REQUEST = re.compile(
+    r"^(?:(?:please|now|then|ok(?:ay)?|also|just|first|quick\s+experiment:?)[,:]?\s+)*(?:run|re-?run|read|look|have\s+a\s+look|"
+    r"tell|show|explain|summari[sz]e|recap|try|revert|undo|back\s+out|give|propose|start|go\s+ahead)\b"
+    r"|^(?:(?:right|ok(?:ay)?|so)[,.]?\s+)?that's\s+(?:it|all|me)\b|^(?:don'?t|do\s+not)\b.*\byet\b", re.I)
+_PROPOSAL = re.compile(
+    r"^(?:i'd|i\s+(?:would|could|can|recommend|suggest)|we\s+(?:could|might)|you\s+(?:could|might)|if\s+you|once\s+you|"
+    r"tell\s+me|(?:my\s+)?(?:recommendation|suggestion)\b|decision\s+for\s+you\b)", re.I)
 _DONE = re.compile(r"- \[x\]|\b(?:done|completed|finished|shipped|merged)\s*[:\-]", re.I)
 _STATE = re.compile(
     r"\b(?:root cause|currently|status|is working|works now|fixed|failed with|failing|blocked|committed|"
@@ -319,9 +347,20 @@ _ATTRIBUTIVE = {"the", "a", "an", "its", "your", "our", "their", "this", "that",
                 "every", "any", "some", "for", "of", "with", "by", "all", "already-"}
 
 
+# "Default: 45 seconds, configured as DEFAULT_TIMEOUT_S" says how a setting works, not that work was done.
+_SETTING = re.compile(r"(?:^|,\s*|\b(?:is|are)\s+)(?:configured|enabled|disabled)\s+(?:as|by|via|through|with|in)\b", re.I)
+
+
+def _plain(sentence: str) -> str:
+    """*sentence* with straight apostrophes, for matching: Codex writes "I\u2019ll" and "haven\u2019t"."""
+    return sentence.replace("\u2019", "'")
+
+
 def _is_completed(sentence: str) -> bool:
     """A statement that work was finished, not planned, conditional, denied or descriptive."""
     if sentence.endswith("?") or _NOT_DONE.search(sentence):
+        return False
+    if _SETTING.search(sentence):
         return False
     for m in _COMPLETED.finditer(sentence):
         before = re.findall(r"[\w'-]+", sentence[:m.start()].lower())
@@ -332,7 +371,7 @@ def _is_completed(sentence: str) -> bool:
 
 def is_chatter(sentence: str) -> bool:
     """Greetings, acknowledgements and short bare questions carry no transferable state."""
-    s = sentence.strip()
+    s = _plain(sentence.strip())
     words = re.findall(r"[a-z']+", s.lower())
     if not words:
         return True
@@ -369,6 +408,38 @@ def _is_task(sentence: str) -> bool:
     return bool(_TASK.search(_NOT_TASK.sub(" ", sentence)))
 
 
+def _dropped_things(sentence: str) -> List[set]:
+    """The things a user's sentence drops for good, each as a set of word stems."""
+    out = []
+    for m in _DROPS.finditer(sentence):
+        if _CONDITION.search(sentence, 0, m.start()):
+            continue
+        thing: List[str] = []
+        for w in m.group(1).split():
+            low = w.lower().rstrip(".")
+            if low in _LIMITS:
+                thing = []  # only in one place or case: the choice itself still holds
+                break
+            if low in _ENDS:
+                break
+            thing.append(low)
+            if w.endswith("."):
+                break
+        if thing:
+            out.append(_word_stems(" ".join(thing)))
+    return [t for t in out if t]
+
+
+def _word_stems(text: str) -> set:
+    return {w[:-1] if len(w) > 3 and w.endswith("s") else w for w in re.findall(r"[a-z0-9]+", text.lower())}
+
+
+def _chooses(sentence: str, thing: set) -> bool:
+    """*sentence* speaks for *thing*: names it, and not after a "not" or "instead of"."""
+    m = _NEGATED.search(sentence)
+    return thing <= _word_stems(sentence[:m.start()] if m else sentence)
+
+
 def _reports(sentence: str) -> bool:
     """A statement of what was decided, dropped or done, or of how things stand now."""
     return any(m and not _CONDITION.search(sentence, 0, m.start())
@@ -387,7 +458,7 @@ def _plan_sentences(sentences: List[str]) -> Dict[str, str]:
     out: Dict[str, str] = {}
     active = False
     for s in sentences:
-        u = _QUOTED.sub(" ", s)
+        u = _QUOTED.sub(" ", _plain(s))
         defer = bool(_DEFER.search(u))
         if _PLAN.search(u) or defer:
             active = True
@@ -422,11 +493,8 @@ MAX_STATE_SENTENCES = 5
 
 
 def _cap_facts(facts: List[str], limit: int = MAX_FACTS) -> List[str]:
-    """Keep at most *limit* facts: those with exact values first, then the most recent."""
-    if len(facts) <= limit:
-        return facts
-    ranked = sorted(range(len(facts)), key=lambda i: (not extract_exact_values(facts[i]), -i))
-    return [facts[i] for i in ranked[:limit]]
+    """Keep at most *limit* facts. They come ranked, the most useful first."""
+    return facts[:limit]
 
 
 def _split_why(sentence: str) -> Tuple[str, str]:
@@ -508,8 +576,9 @@ def build_handoff(
     plan_kind: Dict[str, str] = {}  # user sentences that set work aside for later (_plan_sentences)
     code: List[Dict[str, str]] = []
     seen_code = set()
+    said: Dict[str, Tuple[str, int]] = {}  # sentence -> (role, message number) where it was first said
 
-    for msg in conversation or []:
+    for number, msg in enumerate(conversation or []):
         if isinstance(msg, dict):
             role, content = str(msg.get("role", "")), msg.get("content", "")
         else:
@@ -532,6 +601,8 @@ def build_handoff(
             for s, kind in _plan_sentences(cleaned_msg).items():
                 plan_kind.setdefault(s, kind)
         sentences += [(role, c) for c in cleaned_msg]
+        for c in cleaned_msg:
+            said.setdefault(c, (role, number))
 
     substantive = [(r, s) for r, s in sentences if not is_chatter(s)]
 
@@ -545,17 +616,23 @@ def build_handoff(
 
     found_goal, states, decisions, tasks, facts, completed = "", [], [], [], [], []
     user_tasks: set = set()  # tasks the user stated; they rank above the assistant's
+    dropped_later: set = set()  # choices the user dropped after making them
+    chosen: List[str] = []  # decisions so far, in order
     for role, s in kept:
-        u = _QUOTED.sub(" ", s)  # classify by what the sentence says, not what it quotes
+        u = _QUOTED.sub(" ", _plain(s))  # classify by what the sentence says, not what it quotes
+        if role != "assistant":
+            for thing in _dropped_things(u):
+                dropped_later.update(c for c in chosen if _chooses(_plain(c), thing))
         kind = plan_kind.get(s) if role == "user" else None
         if kind == "defer":
             continue  # "Don't build it yet": about this session, not a task
         if kind == "plan":
             # The user's plan for later is an open task, with its values, never state or done.
-            tasks.append({"task": s, "status": "open"})
+            # "planned" tells the brief to show it whatever its wording ("X must never ...").
+            tasks.append({"task": s, "status": "open", "planned": True})
             user_tasks.add(s)
             continue
-        if role == "assistant" and _NARRATION.match(s):
+        if role == "assistant" and _NARRATION.match(u):
             continue  # "I'll switch to the Edit tool": its exact values are still kept below
         if s.endswith("?"):
             # A question is not a task, decision or state; keep it only for its values.
@@ -567,12 +644,13 @@ def build_handoff(
                 user_tasks.add(s)
         elif _REJECTED.search(u):
             decisions.append({"what": s, "why": "", "status": "rejected"})
-        elif _DECISION.search(u):
+        elif _DECISION.search(u) or (role == "user" and _USER_DECISION.search(u) and not _FOR_NOW.search(u)):
             what, why = _split_why(s)
             if _NARRATION.match(why):
                 facts.append(what)  # "X, so I'll do Y": a fact and a plan, not a decision
                 continue
             decisions.append({"what": what, "why": why, "status": "made"})
+            chosen.append(what)
         elif not found_goal and _GOAL.search(u) and not s.endswith("?"):
             found_goal = s
         elif _is_completed(u):
@@ -589,6 +667,10 @@ def build_handoff(
                 found_goal = s
                 facts.remove(s)
                 break
+
+    for d in decisions:
+        if d["what"] in dropped_later:
+            d["status"] = "rejected"  # said, then dropped: the next session must not go back to it
 
     # Long sessions: keep the latest decisions and tasks. Facts are capped below.
     # What a cap drops goes to ``overflow`` (if given) so the caller can keep it
@@ -667,9 +749,18 @@ def build_handoff(
         state_text = " ".join(picked)
         older_states = [s for s in states if s not in picked]
         completed = [c for c in completed if c not in picked]
-    # Facts with exact values first, then plain statements.
-    facts.sort(key=lambda s: 0 if extract_exact_values(s) else 1)
-    facts = older_states + facts
+
+    def rank(s: str) -> Tuple[int, int]:
+        # What the user said first, then the agent's findings; with exact values before without;
+        # requests the session carried out and the agent's proposals last. Newest message first:
+        # the last instructions and the closing summary say the most about what comes next.
+        role, number = said.get(s, ("assistant", -1))
+        valued = bool(extract_exact_values(s))
+        if (_REQUEST if role != "assistant" else _PROPOSAL).match(_plain(s)):
+            return 4, -number
+        return (0 if valued else 1) + (2 if role == "assistant" else 0), -number
+
+    facts = sorted(older_states + facts, key=rank)  # stable: one message's sentences keep their order
     # Agent-supplied facts are always kept; only the extracted ones are capped.
     own = set((supplied or {}).get("key_facts", []))
     keep = set(_cap_facts([f for f in facts if f not in own]))
