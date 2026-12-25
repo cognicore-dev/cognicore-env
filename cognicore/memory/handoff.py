@@ -249,8 +249,35 @@ _PLAN = re.compile(
     r"\b(?:in|for|during|(?:as\s+)?part\s+of)\s+(?:the\s+)?next\s+(?:session|time|chat|conversation)\b"
     r"|^(?:also[,:]?\s+|and\s+)?next\s+(?:session|time)\b(?!\s+(?:tokens?|ids?|keys?|cookies?|files?|objects?)\b)"
     r"|^(?:also[,:]?\s+|and\s+)?(?:tomorrow|later(?:\s+on)?)\b[,:]?\s+(?:we|you|i|let'?s)\b"
+    # "Later you told me ..." is about the past
+    r"(?!\s+(?:\w+ly\s+|also\s+|then\s+)?(?:(?!need|feed|embed|seed)\w+ed|told|said|gave|found|saw|made|went|did|had|"
+    r"was|were|got|took|chose|wrote|built|sent|ran|kept|left|began|came|thought|knew)\b)"
     r"|\b(?:we|you|i)(?:'ll|\s+will)\s+(?:do|add|build|implement|handle|tackle|pick\s+up|finish)\b"
     r"[^.;]*\b(?:next\s+(?:session|time)|tomorrow)\b", re.I)
+# A sentence after the plan that reports something instead of planning it: a decision, a rejected
+# option (_REJECTED), finished work or the current state. The keyword lists used outside a plan are
+# too broad here: "is logged with the error code E_X" and "files are deleted by the job" are details
+# of the plan.
+_DONE_VERBS = (
+    r"fixed|done|finished|completed|committed|pushed|merged|published|released|"
+    r"deployed|shipped|added|created|implemented|installed|renamed|removed|deleted|updated|refactored|migrated|"
+    r"upgraded|replaced|moved")
+_REPORT = re.compile(
+    r"\b(?:decided|(?:we|i|you)(?:'ve|\s+have)?\s+(?:agreed|chose|chosen|opted|picked|settled\s+on|went\s+with|"
+    r"switched))\b|^decision\s*:"
+    # "Fixed: ...", "Merged as #212"; not "Fixed window of 60 seconds"
+    r"|^(?:already\s+)?(?:" + _DONE_VERBS + r")(?:\s*[:,]|\s+(?:the|a|an|it|this|that|these|all|both|in|on|as|to|and|our|my|"
+    r"[0-9a-f]{7,40})\b)"
+    r"|\b(?:i|we|you)(?:'ve|\s+have)?\s+(?:already\s+|just\s+|also\s+)*(?:" + _DONE_VERBS + r")\b"
+    r"|\b(?:has|have)\s+(?:already\s+|just\s+|now\s+)?been\s+(?:" + _DONE_VERBS + r")\b"
+    r"|\b(?:is|are)\s+(?:now|already)\s+(?:live|" + _DONE_VERBS + r")\b"
+    r"|\b(?:is|are|was|were)\s+(?:fixed|done|finished|merged|deployed|released|shipped|live)\s*[.!]*$"
+    r"|\b(?:is|are|keeps?)\s+(?:still\s+|now\s+|currently\s+)*(?:failing|broken|crashing|passing|blocked\s+(?:on|by))\b"
+    r"|\broot\s+cause\b|\bcurrently\b|\bworks\s+now\b", re.I)
+# "If the upload is failing, retry it": a condition of the plan, not a report.
+_CONDITION = re.compile(r"\b(?:if|when|whenever|once|unless|until|after)\b", re.I)
+# A short detail of the plan, which is_fragment would drop: "It will use the header X."
+_PLAN_DETAIL = re.compile(r"^(?:it|they|these|this)\b(?:\s+\S+){2,}[.!]$", re.I)
 # "Don't build it yet", "not now": part of a plan, but an instruction about this session, not a task.
 _DEFER = re.compile(
     r"\b(?:don'?t|do\s+not)\s+(?:\w+\s+){0,2}?(?:implement|build|start|do|write|code|change|add|make|touch)\b"
@@ -342,12 +369,19 @@ def _is_task(sentence: str) -> bool:
     return bool(_TASK.search(_NOT_TASK.sub(" ", sentence)))
 
 
+def _reports(sentence: str) -> bool:
+    """A statement of what was decided, dropped or done, or of how things stand now."""
+    return any(m and not _CONDITION.search(sentence, 0, m.start())
+               for m in (_REPORT.search(sentence), _REJECTED.search(sentence)))
+
+
 def _plan_sentences(sentences: List[str]) -> Dict[str, str]:
     """The sentences of one user message that set work aside for later.
 
     Returns {sentence: "plan" | "defer"}. The plan starts at the first sentence that says the
-    work is for later and runs to the end of the message, except questions, and except where the
-    user asks for something now ("Summarize where we are."), which ends it. "defer" marks an
+    work is for later and runs to the end of the message, except questions and sentences that
+    report something ("We decided ...", "Fixed: ..."), which keep their own type, and except where
+    the user asks for something now ("Summarize where we are."), which ends it. "defer" marks an
     instruction like "Don't build it yet": part of the plan, but not a task.
     """
     out: Dict[str, str] = {}
@@ -359,7 +393,7 @@ def _plan_sentences(sentences: List[str]) -> Dict[str, str]:
             active = True
         elif active and _NOW.search(u):
             active = False
-        if active and not s.endswith("?"):
+        if active and not s.endswith("?") and (_PLAN.search(u) or defer or not _reports(u)):
             bare_defer = defer and not _PLAN.search(u) and not extract_exact_values(s)
             out[s] = "defer" if bare_defer else "plan"
     return out
@@ -500,8 +534,14 @@ def build_handoff(
         sentences += [(role, c) for c in cleaned_msg]
 
     substantive = [(r, s) for r, s in sentences if not is_chatter(s)]
-    fragments = [s for _, s in substantive if is_fragment(s)]
-    kept = _dedupe([(r, s) for r, s in substantive if not is_fragment(s)])
+
+    def dropped(role: str, s: str) -> bool:
+        # In a plan, "It will use the header X" refers to the task before it: keep it.
+        detail = role == "user" and plan_kind.get(s) == "plan" and _PLAN_DETAIL.match(s)
+        return is_fragment(s) and not detail
+
+    fragments = [s for r, s in substantive if dropped(r, s)]
+    kept = _dedupe([(r, s) for r, s in substantive if not dropped(r, s)])
 
     found_goal, states, decisions, tasks, facts, completed = "", [], [], [], [], []
     user_tasks: set = set()  # tasks the user stated; they rank above the assistant's

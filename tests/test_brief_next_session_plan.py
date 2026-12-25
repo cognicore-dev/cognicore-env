@@ -212,3 +212,99 @@ def test_tasks_are_dropped_only_above_the_cap(by_user, by_assistant):
     kept = theirs[-(MAX_TASKS - by_user):]
     assert _tasks(doc) == mine + kept
     assert [t for t in theirs if t in overflow] == theirs[:len(theirs) - len(kept)]
+
+
+# A plan message can also report things. Those sentences keep their own type.
+AFTER_PLAN = "Tomorrow we move uploads to the bucket media-eu."
+
+
+def _with_plan(sentence, plan=AFTER_PLAN):
+    return _handoff([
+        {"role": "user", "content": "The uploader is slow on large files."},
+        {"role": "assistant", "content": "The chunk size was the cause, so uploads now stream."},
+        {"role": "user", "content": f"{plan} {sentence}"},
+    ])
+
+
+@pytest.mark.parametrize("sentence", [
+    "We decided to use Postgres instead of MySQL.",
+    "We agreed to keep the old endpoint until March.",
+    "Decision: thumbnails stay on local disk.",
+])
+def test_a_decision_after_a_plan_stays_a_decision(sentence):
+    doc = _with_plan(sentence)
+    assert _tasks(doc) == [AFTER_PLAN]
+    assert [d["status"] for d in doc["decisions"]] == ["made"]
+
+
+@pytest.mark.parametrize("sentence", [
+    "We tried gzip and it didn't work.",
+    "We ruled out a second queue.",
+])
+def test_a_rejected_option_after_a_plan_stays_rejected(sentence):
+    doc = _with_plan(sentence)
+    assert _tasks(doc) == [AFTER_PLAN]
+    assert {"what": sentence, "why": "", "status": "rejected"} in doc["decisions"]
+
+
+@pytest.mark.parametrize("sentence", [
+    "Fixed: the login bug is done.",
+    "I merged the logging change as #212.",
+    "The avatar fix has been deployed.",
+    "Added the missing index on orders.",
+    "The signup form is fixed.",
+])
+def test_finished_work_after_a_plan_is_not_an_open_task(sentence):
+    doc = _with_plan(sentence, "Next time we add retries. Don't build it yet.")
+    assert _tasks(doc) == ["Next time we add retries."]
+    assert sentence in doc["completed"] or sentence in doc["current_state"]
+
+
+@pytest.mark.parametrize("sentence", [
+    "The checkout test is failing with error E42.",
+    "The staging deploy is currently blocked by the firewall.",
+    "The nightly job is still broken.",
+])
+def test_the_current_state_after_a_plan_stays_the_state(sentence):
+    plan = "Next session we add rate limiting at 100 requests per minute."
+    doc = _with_plan(sentence, plan)
+    assert _tasks(doc) == [plan]
+    assert sentence in doc["current_state"]
+
+
+@pytest.mark.parametrize("sentence", [
+    "Later you told me the port was 5432.",
+    "Later we moved the port to 5433.",
+    "Later on I found the config in deploy/app.toml.",
+])
+def test_later_about_the_past_is_not_a_plan(sentence):
+    assert _tasks(_handoff([{"role": "user", "content": sentence}])) == []
+
+
+@pytest.mark.parametrize("sentence", [
+    "Later we need to rotate the key in deploy/app.toml.",
+    "Later we move the port to 5433.",
+    "Later on I'll add the metric upload_seconds.",
+])
+def test_later_about_the_future_is_a_plan(sentence):
+    assert _tasks(_handoff([{"role": "user", "content": sentence}])) == [sentence]
+
+
+@pytest.mark.parametrize("sentence", [
+    "The limit is LIMIT_PER_MIN = 100 in api/limits.py.",
+    "A rejected upload is logged with the error code E_TOO_BIG.",
+    "If the upload is failing with E_NET, retry it 3 times.",
+    "When a part was sent twice, keep the first one.",
+    "Expired files are deleted by the job media_sweep.",
+    "Validation is done in api/validate.py.",
+    "Fixed window of 60 seconds, set by RATE_WINDOW.",
+    "It will use the header X-Upload-Id.",
+    "Uploads over 50 MB are rejected with a 413.",
+])
+def test_details_of_the_plan_are_still_tasks(sentence):
+    assert _tasks(_with_plan(sentence)) == [AFTER_PLAN, sentence]
+
+
+def test_the_plan_goes_on_after_a_sentence_that_reports_something():
+    doc = _with_plan("The nightly job is still broken. The new prefix is media/v2.")
+    assert _tasks(doc) == [AFTER_PLAN, "The new prefix is media/v2."]
