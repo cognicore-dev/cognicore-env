@@ -364,12 +364,11 @@ Note: SQLite VACUUM reclaims logical database space but does not guarantee crypt
         finally:
             conn.close()
             
-        # Run VACUUM to ensure disk blocks are overwritten and space reclaimed
-        conn_vac = sqlite3.connect(backend.db_path, isolation_level=None)
-        try:
-            conn_vac.execute("VACUUM")
-        finally:
-            conn_vac.close()
+        # VACUUM, and overwrite what Windows kept past the end of the file while another
+        # connection had it mapped, so deleted text is not left in the file
+        from cognicore.utils.sqlite import vacuum_and_wipe
+
+        vacuum_and_wipe(backend.db_path)
             
     except Exception as e:
         import logging

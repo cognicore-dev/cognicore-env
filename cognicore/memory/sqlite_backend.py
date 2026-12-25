@@ -427,6 +427,13 @@ def wait_for_embeddings() -> None:
 # Databases whose tables this process has set up: (class's _init_db, path) -> (token, schema
 # version). A few hundred bytes each; the oldest are forgotten past SCHEMA_READY_KEPT.
 SCHEMA_READY_KEPT = 4096
+
+# Connections read the database through a memory map of its file (up to MMAP_BYTES of it): a page
+# comes straight from the system's file cache instead of one read call per page. The MCP servers
+# open a connection per tool call, and each starts with an empty page cache; on Windows reading
+# the 100 candidates of a search took 1.24 ms without the map and 0.70 ms with it. Writes still
+# go through the file. Address space only: the pages are the file cache's, not this process's.
+MMAP_BYTES = 256 << 20
 _schema_ready: "OrderedDict[tuple, tuple]" = OrderedDict()
 _schema_ready_lock = threading.Lock()
 
@@ -478,9 +485,23 @@ class SQLiteMemoryBackend(MemoryBackend):
         return (type(self)._init_db, self._resolved_path())
 
     def _schema_known(self) -> bool:
-        """Whether this process has set up this database's tables already and nothing changed since."""
+        """Whether this process has set up this database's tables already and nothing changed since.
+
+        The connection that checked is kept for this backend's first query on the same thread: an
+        MCP tool call then opens one connection instead of two, and SQLite reads the schema once
+        (0.85 ms a connection on Windows). It is closed when the backend is."""
         known = _schema_ready.get(self._schema_key())
-        return known is not None and self._schema_identity() == known
+        if known is None:
+            return False
+        conn = self._connect(check_same_thread=False)  # any thread may close it, see _get_conn
+        if self._schema_identity_of(conn) != known:
+            conn.close()
+            return False
+        if type(self)._get_conn is SQLiteMemoryBackend._get_conn:  # a subclass opens its own kind
+            self._first_conn = (conn, threading.get_ident())
+        else:
+            conn.close()
+        return True
 
     def _remember_schema(self) -> None:
         identity = self._schema_identity()
@@ -504,10 +525,20 @@ class SQLiteMemoryBackend(MemoryBackend):
             self._resolved = memo
         return memo[2]
 
-    def _get_conn(self):
-        conn = sqlite3.connect(self.db_path)
+    def _connect(self, **options):
+        conn = sqlite3.connect(self.db_path, **options)
         conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA mmap_size = {MMAP_BYTES}")  # nosec B608 - an integer constant
         return conn
+
+    def _get_conn(self):
+        first = self.__dict__.pop("_first_conn", None)  # one taker: pop is atomic
+        if first is not None:
+            conn, thread = first
+            if thread == threading.get_ident():
+                return conn
+            conn.close()  # another thread (the background embedder) came first
+        return self._connect()
 
     def _init_db(self):
         with self._get_conn() as conn:

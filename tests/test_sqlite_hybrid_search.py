@@ -727,3 +727,63 @@ def test_tables_are_checked_again_after_a_schema_change_or_a_new_file(tmp_path, 
     fresh = SQLiteMemoryBackend(str(path))
     assert fresh.store(MemoryEntry(text="saved into the new file", category="general"))
     assert len(calls) == 3
+
+
+def test_a_reopened_backend_searches_on_the_connection_that_checked_its_tables(tmp_path, monkeypatch):
+    """An MCP tool call (a new backend, then one search) opens one connection, not two."""
+    path = str(tmp_path / "c.db")
+    SQLiteMemoryBackend(path).store(MemoryEntry(text="the harbour opens at dawn", category="general"))
+    opened = []
+    real = sb.sqlite3.connect
+    monkeypatch.setattr(sb.sqlite3, "connect", lambda *a, **k: opened.append(1) or real(*a, **k))
+    results = SQLiteMemoryBackend(path).search("harbour dawn")
+    assert [r.entry.text for r in results] == ["the harbour opens at dawn"]
+    assert len(opened) == 1
+
+
+def test_the_checking_connection_goes_only_to_its_own_thread(tmp_path):
+    import threading
+
+    path = str(tmp_path / "t.db")
+    SQLiteMemoryBackend(path).store(MemoryEntry(text="kept for its own thread", category="general"))
+    backend = SQLiteMemoryBackend(path)
+    first = backend._first_conn[0]
+    seen = []
+
+    def other():
+        conn = backend._get_conn()  # another thread: a connection of its own; the kept one is closed
+        seen.append(conn is not first and conn.execute("SELECT count(*) FROM memory_entries").fetchone()[0])
+        conn.close()
+
+    worker = threading.Thread(target=other)
+    worker.start()
+    worker.join()
+    assert seen == [1]
+    with pytest.raises(sb.sqlite3.ProgrammingError):
+        first.execute("SELECT 1")  # closed
+    assert backend.search("kept thread")  # this thread opens a new one
+
+
+def test_connections_read_through_a_memory_map(tmp_path):
+    backend = SQLiteMemoryBackend(str(tmp_path / "m.db"))
+    with backend._get_conn() as conn:
+        assert conn.execute("PRAGMA mmap_size").fetchone()[0] == sb.MMAP_BYTES
+
+
+def test_vacuum_leaves_no_deleted_text_in_the_file_while_another_connection_maps_it(tmp_path):
+    """Windows will not cut off the end of a memory-mapped file, where VACUUM leaves the old pages."""
+    from cognicore.utils.sqlite import vacuum_and_wipe
+
+    path = tmp_path / "w.db"
+    backend = SQLiteMemoryBackend(str(path))
+    backend.store_many([MemoryEntry(text=f"secret plan number {i} for the merger", category="general")
+                        for i in range(400)])
+    backend.store(MemoryEntry(text="the one note that stays", category="general"))
+    reader = backend._get_conn()  # maps the file, as a search in another request would
+    assert reader.execute("SELECT count(*) FROM memory_entries").fetchone()[0] == 401
+    with backend._get_conn() as conn:
+        conn.execute("DELETE FROM memory_entries WHERE text LIKE 'secret plan%'")
+    vacuum_and_wipe(path)
+    assert b"secret plan" not in path.read_bytes()
+    assert [r[0] for r in reader.execute("SELECT text FROM memory_entries")] == ["the one note that stays"]
+    reader.close()
