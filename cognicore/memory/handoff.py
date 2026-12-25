@@ -242,6 +242,29 @@ _NOT_TASK = re.compile(
     # "That's the most useful next step." names no step; "Next step: ..." does.
     r"|\bnext\s+steps?\b(?!\s*(?::|-|is\b|are\b|would be\b|will be\b|here\b))"
     r"|\bto-?do\s+(?:tool|app|tracker|feature)s?\b", re.I)
+# A user setting work aside for later: "Next session we add X", "For the next session: ...",
+# "Tomorrow we move ...", "Also part of next session: ...". From that sentence on, the rest of the
+# user's message is the plan (see _plan_sentences). "The next session token expires" is not a plan.
+_PLAN = re.compile(
+    r"\b(?:in|for|during|(?:as\s+)?part\s+of)\s+(?:the\s+)?next\s+(?:session|time|chat|conversation)\b"
+    r"|^(?:also[,:]?\s+|and\s+)?next\s+(?:session|time)\b(?!\s+(?:tokens?|ids?|keys?|cookies?|files?|objects?)\b)"
+    r"|^(?:also[,:]?\s+|and\s+)?(?:tomorrow|later(?:\s+on)?)\b[,:]?\s+(?:we|you|i|let'?s)\b"
+    r"|\b(?:we|you|i)(?:'ll|\s+will)\s+(?:do|add|build|implement|handle|tackle|pick\s+up|finish)\b"
+    r"[^.;]*\b(?:next\s+(?:session|time)|tomorrow)\b", re.I)
+# "Don't build it yet", "not now": part of a plan, but an instruction about this session, not a task.
+_DEFER = re.compile(
+    r"\b(?:don'?t|do\s+not)\s+(?:\w+\s+){0,2}?(?:implement|build|start|do|write|code|change|add|make|touch)\b"
+    r"[^.;]{0,40}\byet\b|^not\s+(?:yet|now)\b", re.I)
+# A request for something now ends the plan: "Summarize where we are."
+_NOW = re.compile(
+    r"^(?:please\s+|now\s+|ok(?:ay)?,?\s+)?(?:summari[sz]e|recap|tell|show|explain|list|give|reply|answer|stop|"
+    r"run|commit|push|wrap\s+up|write\s+up)\b", re.I)
+# An assistant hedging, not committing to work: "I'd need to confirm ...", "it may need to ...",
+# "I need to know which region ...". The user's own tasks are never filtered this way.
+_HEDGE = re.compile(
+    r"\b(?:i'?d|we'?d|you'?d|it'?d|would|may|might|could|possibly|probably|perhaps)\s+(?:also\s+|still\s+|first\s+)?"
+    r"(?:need|have|want)\s+to\b"
+    r"|\bi\s+(?:need|have)\s+to\s+(?:know|confirm|check\s+with\s+you|ask)\b", re.I)
 _DONE = re.compile(r"- \[x\]|\b(?:done|completed|finished|shipped|merged)\s*[:\-]", re.I)
 _STATE = re.compile(
     r"\b(?:root cause|currently|status|is working|works now|fixed|failed with|failing|blocked|committed|"
@@ -317,6 +340,29 @@ def stated_goal(conversation: List[Any]) -> str:
 
 def _is_task(sentence: str) -> bool:
     return bool(_TASK.search(_NOT_TASK.sub(" ", sentence)))
+
+
+def _plan_sentences(sentences: List[str]) -> Dict[str, str]:
+    """The sentences of one user message that set work aside for later.
+
+    Returns {sentence: "plan" | "defer"}. The plan starts at the first sentence that says the
+    work is for later and runs to the end of the message, except questions, and except where the
+    user asks for something now ("Summarize where we are."), which ends it. "defer" marks an
+    instruction like "Don't build it yet": part of the plan, but not a task.
+    """
+    out: Dict[str, str] = {}
+    active = False
+    for s in sentences:
+        u = _QUOTED.sub(" ", s)
+        defer = bool(_DEFER.search(u))
+        if _PLAN.search(u) or defer:
+            active = True
+        elif active and _NOW.search(u):
+            active = False
+        if active and not s.endswith("?"):
+            bare_defer = defer and not _PLAN.search(u) and not extract_exact_values(s)
+            out[s] = "defer" if bare_defer else "plan"
+    return out
 
 
 def is_misread_task(task: str) -> bool:
@@ -425,6 +471,7 @@ def build_handoff(
     """
     supplied, redactions = parse_supplied_handoff(supplied)
     sentences: List[Tuple[str, str]] = []  # (role, sentence)
+    plan_kind: Dict[str, str] = {}  # user sentences that set work aside for later (_plan_sentences)
     code: List[Dict[str, str]] = []
     seen_code = set()
 
@@ -446,26 +493,38 @@ def build_handoff(
                 ctx = extract_sentences(before)
                 code.append({"lang": lang, "code": body, "context": ctx[-1] if ctx else ""})
         text = re.sub(r"```[\s\S]*?```", " ", content)
-        for sent in extract_sentences(text):
-            cleaned = clean_statement(sent)
-            if cleaned:
-                sentences.append((role, cleaned))
+        cleaned_msg = [c for c in (clean_statement(sent) for sent in extract_sentences(text)) if c]
+        if role == "user":
+            for s, kind in _plan_sentences(cleaned_msg).items():
+                plan_kind.setdefault(s, kind)
+        sentences += [(role, c) for c in cleaned_msg]
 
     substantive = [(r, s) for r, s in sentences if not is_chatter(s)]
     fragments = [s for _, s in substantive if is_fragment(s)]
     kept = _dedupe([(r, s) for r, s in substantive if not is_fragment(s)])
 
     found_goal, states, decisions, tasks, facts, completed = "", [], [], [], [], []
+    user_tasks: set = set()  # tasks the user stated; they rank above the assistant's
     for role, s in kept:
         u = _QUOTED.sub(" ", s)  # classify by what the sentence says, not what it quotes
+        kind = plan_kind.get(s) if role == "user" else None
+        if kind == "defer":
+            continue  # "Don't build it yet": about this session, not a task
+        if kind == "plan":
+            # The user's plan for later is an open task, with its values, never state or done.
+            tasks.append({"task": s, "status": "open"})
+            user_tasks.add(s)
+            continue
         if role == "assistant" and _NARRATION.match(s):
             continue  # "I'll switch to the Edit tool": its exact values are still kept below
         if s.endswith("?"):
             # A question is not a task, decision or state; keep it only for its values.
             if extract_exact_values(s):
                 facts.append(s)
-        elif _is_task(u):
+        elif _is_task(u) and not (role == "assistant" and _HEDGE.search(u)):
             tasks.append({"task": s, "status": "done" if _DONE.search(u) else "open"})
+            if role == "user":
+                user_tasks.add(s)
         elif _REJECTED.search(u):
             decisions.append({"what": s, "why": "", "status": "rejected"})
         elif _DECISION.search(u):
@@ -494,11 +553,18 @@ def build_handoff(
     # Long sessions: keep the latest decisions and tasks. Facts are capped below.
     # What a cap drops goes to ``overflow`` (if given) so the caller can keep it
     # searchable without putting it in the handoff.
+    # Tasks the user stated come first, then the assistant's; the cap keeps the latest of each,
+    # the user's first.
+    by_user = [t for t in tasks if t["task"] in user_tasks]
+    by_assistant = [t for t in tasks if t["task"] not in user_tasks]
+    keep_user = by_user[-MAX_TASKS:]
+    keep_assistant = by_assistant[max(0, len(by_assistant) - (MAX_TASKS - len(keep_user))):]
+    dropped_tasks = by_user[:len(by_user) - len(keep_user)] + by_assistant[:len(by_assistant) - len(keep_assistant)]
     if overflow is not None:
         overflow.extend(d["what"] + (f" (why: {d['why']})" if d["why"] else "") for d in decisions[:-MAX_DECISIONS])
-        overflow.extend(t["task"] for t in tasks[:-MAX_TASKS])
+        overflow.extend(t["task"] for t in dropped_tasks)
         overflow.extend(completed[:-MAX_COMPLETED])
-    decisions, tasks, completed = decisions[-MAX_DECISIONS:], tasks[-MAX_TASKS:], completed[-MAX_COMPLETED:]
+    decisions, tasks, completed = decisions[-MAX_DECISIONS:], keep_user + keep_assistant, completed[-MAX_COMPLETED:]
 
     if supplied and compact:
         # The supplied handoff is a summary (e.g. AI compression): keep an extracted
