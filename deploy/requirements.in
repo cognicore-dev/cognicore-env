@@ -7,7 +7,7 @@ jsonschema
 requests
 fastapi
 uvicorn
-mcp==1.30.0
+mcp==2.4.1
 PyJWT
 cryptography
 httpx
