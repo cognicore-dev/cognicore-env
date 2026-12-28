@@ -10,7 +10,7 @@ import jwt
 import pytest
 
 from cognicore.connectors import remote, teams
-from cognicore.memory.context_preservation import save_session
+from cognicore.memory.context_preservation import recent_sessions, save_session
 
 ALICE, BOB, CAROL, DAN = "github:1", "google:2", "github:3", "google:4"
 SECRET = "sk-" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6"
@@ -43,6 +43,12 @@ def team(action, user, **kw):
     return remote.cognicore_team(action, _ctx(user), **kw)
 
 
+def handoff(user):
+    """Share the user's newest session, named by its id."""
+    newest = recent_sessions(remote.get_backend(_ctx(user)), limit=1)[0]["session_id"]
+    return team("handoff", user, team="Acme", text=newest)
+
+
 def _code(out):
     return out.split(": ", 1)[1].split()[0]
 
@@ -67,10 +73,10 @@ def acme():
 
 def test_a_teammate_continues_from_a_shared_handoff_with_its_exact_values(acme):
     _save(ALICE)
-    out = team("handoff", ALICE, team="Acme")
+    out = handoff(ALICE)
     assert out.startswith("Shared handoff") and "with Acme" in out, out
     brief = team("resume", BOB, team="Acme")
-    assert brief.startswith(f"Team Acme: handoff {_team_session_id(out)} shared by Alice from claude-code")
+    assert brief.splitlines()[1].startswith(f"Team Acme: handoff {_team_session_id(out)} shared by Alice from claude-code")
     for value in ("invoices API", "refunds", "ROUND_HALF_UP", "billing/refunds.py", "8443"):
         assert value in brief, value
     assert SECRET not in brief  # redacted when saved, and again when shared
@@ -80,12 +86,12 @@ def test_a_teammate_continues_from_a_shared_handoff_with_its_exact_values(acme):
 def test_sharing_again_is_a_no_op_until_the_session_changes(acme):
     backend = remote.get_backend(_ctx(ALICE))
     save_session(backend, supplied_handoff=HANDOFF, agent="codex", session_key="k1")
-    first = team("handoff", ALICE, team="Acme")
-    assert team("handoff", ALICE, team="Acme").startswith("Acme already has the latest version")
+    first = handoff(ALICE)
+    assert handoff(ALICE).startswith("Acme already has the latest version")
     time.sleep(0.01)
     save_session(backend, supplied_handoff={**HANDOFF, "current_state": "Refunds migrated too; ready for review"},
                  agent="codex", session_key="k1")
-    again = team("handoff", ALICE, team="Acme")
+    again = handoff(ALICE)
     assert again.startswith("Updated handoff") and _team_session_id(again) == _team_session_id(first)
     assert "ready for review" in team("resume", BOB, team="Acme")
     assert len(team("handoffs", CAROL, team="Acme").splitlines()) == 1
@@ -98,7 +104,7 @@ def test_a_session_is_picked_by_id_or_topic_and_listed_with_who_shared_it(acme):
     assert "billing" in team("resume", BOB, team="Acme", text=_team_session_id(by_id)).lower()
     team("handoff", ALICE, team="Acme", text="flaky login")
     _save(BOB, {"goal": "Write the refunds runbook", "current_state": "Outline done"})
-    team("handoff", BOB, team="Acme")
+    handoff(BOB)
     listing = team("handoffs", CAROL, team="Acme").splitlines()
     assert len(listing) == 3
     assert sum("(shared by Alice)" in line for line in listing) == 2 and "(shared by Bob)" in listing[0]
@@ -110,14 +116,14 @@ def test_a_session_is_picked_by_id_or_topic_and_listed_with_who_shared_it(acme):
 
 def test_roles_decide_who_shares_and_unshares(acme):
     _save(CAROL)
-    assert "needs the owner or editor role" in team("handoff", CAROL, team="Acme")
+    assert "needs the owner or editor role" in handoff(CAROL)
     _save(ALICE)
-    alice_copy = _team_session_id(team("handoff", ALICE, team="Acme"))
+    alice_copy = _team_session_id(handoff(ALICE))
     assert "needs the owner or editor role" in team("unshare", CAROL, team="Acme", text=alice_copy)
     assert team("unshare", BOB, team="Acme", text=alice_copy) == \
         "Error: Editors can unshare only the handoffs they shared."
     _save(BOB, {"goal": "Write the refunds runbook"})
-    bob_copy = _team_session_id(team("handoff", BOB, team="Acme"))
+    bob_copy = _team_session_id(handoff(BOB))
     assert team("unshare", BOB, team="Acme", text=bob_copy).startswith("Unshared")
     assert team("unshare", ALICE, team="Acme", text=alice_copy).startswith("Unshared")
     assert team("resume", BOB, team="Acme") == "No handoffs shared with Acme yet."
@@ -128,7 +134,7 @@ def test_roles_decide_who_shares_and_unshares(acme):
 
 def test_recall_finds_handoff_facts_labelled_with_the_sharer_and_unsharing_removes_them(acme):
     _save(ALICE)
-    copy = _team_session_id(team("handoff", ALICE, team="Acme"))
+    copy = _team_session_id(handoff(ALICE))
     hit = [line for line in remote.cognicore_recall("invoices API port 8443", _ctx(BOB)).splitlines()
            if "8443" in line]
     assert hit and "team Acme, shared by Alice" in hit[0], hit
@@ -140,7 +146,7 @@ def test_recall_finds_handoff_facts_labelled_with_the_sharer_and_unsharing_remov
 def test_the_team_copy_names_the_project_folder_not_the_sharers_home_path(acme, tmp_path):
     save_session(remote.get_backend(_ctx(ALICE)), supplied_handoff=HANDOFF,
                  project=str(tmp_path / "Users" / "alice" / "work" / "acme-api"))
-    copy = _team_session_id(team("handoff", ALICE, team="Acme"))
+    copy = _team_session_id(handoff(ALICE))
     db = remote._teams()._db_path(acme)
     with sqlite3.connect(db) as conn:
         project, doc = conn.execute("SELECT project, handoff_json FROM sessions WHERE session_id = ?",
@@ -152,10 +158,10 @@ def test_the_team_copy_names_the_project_folder_not_the_sharers_home_path(acme, 
 def test_a_team_holds_a_bounded_number_of_handoffs(acme, monkeypatch):
     monkeypatch.setattr(teams, "MAX_HANDOFFS", 1)
     _save(ALICE)
-    team("handoff", ALICE, team="Acme")
-    assert team("handoff", ALICE, team="Acme").startswith("Acme already has")  # updating never counts
+    handoff(ALICE)
+    assert handoff(ALICE).startswith("Acme already has")  # updating never counts
     _save(ALICE, {"goal": "Fix the flaky login test"})
-    assert team("handoff", ALICE, team="Acme") == \
+    assert handoff(ALICE) == \
         "Error: Acme already has 1 shared handoffs; unshare some first."
 
 

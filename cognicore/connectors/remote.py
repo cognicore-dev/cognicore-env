@@ -501,11 +501,13 @@ def cognicore_recall(query: str, ctx: Context, category: str = "", scope: str = 
 
     shown = {text.strip().lower() for text, _, _ in exact}
     names: dict = {}
+    from_team = False
     lines = head + [f"Found {len(ranked)} memories:"]
     for t, r, norm in ranked:
         if r.entry.text.strip().lower() in shown:
             continue
         day = iso_day(r.entry.timestamp) if getattr(r.entry, "timestamp", None) else ""
+        said = r.entry.text
         if t is None:
             by = f", by {r.entry.source_agent}" if getattr(r.entry, "source_agent", "") else ""
             where, ref = r.entry.category + by, r.entry.entry_id
@@ -515,9 +517,13 @@ def cognicore_recall(query: str, ctx: Context, category: str = "", scope: str = 
             sharer = (r.entry.metadata or {}).get("shared_by", "")
             where = f"team {t['name']}, shared by {names[t['team_id']].get(sharer, sharer)}, {r.entry.category}"
             ref = f"team:{t['team_id']}:{r.entry.entry_id}"
-        lines.append(f"  [{norm:.2f}] {r.entry.text} ({where}{', ' + day if day else ''}) #{ref}")
-    res = "\n".join(lines)
-    return res
+            said, from_team = " ".join(said.split()), True  # on one line, so it can't pose as another result
+        lines.append(f"  [{norm:.2f}] {said} ({where}{', ' + day if day else ''}) #{ref}")
+    if from_team:
+        from cognicore.connectors.teams import RECALL_NOTE
+
+        lines.insert(0, RECALL_NOTE)
+    return "\n".join(lines)
 
 
 @_tool("Delete a memory", _DELETE)
@@ -546,11 +552,11 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
     """Team memory shared across members' AI apps. action: share (team, text; secrets redacted), create (name),
     invite (team, role: owner|editor|viewer; single-use code, 7 days), join (code), list, members (team),
     set_role (team, member, role), audit (team). your_name: shown to teammates. Memory search includes your teams.
-    Session handoffs: handoff (team, text: id or topic of your saved session, else the latest; copies its
-    handoff to the team, secrets redacted), handoffs (team), resume (team, text: a handoff's id or topic, else
+    Session handoffs: handoff (team, text: id or topic of your saved session, secrets redacted; without text,
+    lists your last 5), handoffs (team), resume (team, text: a handoff's id or topic, else
     the newest; a teammate's handoff to continue from), unshare (team, text: handoff id)."""
     from cognicore.connectors.teams import SESSION_ID, TeamError
-    from cognicore.memory.context_preservation import saved_handoff
+    from cognicore.memory.context_preservation import recent_sessions, saved_handoff, topic_words
 
     user = _authenticated_user(ctx)
     if not user:
@@ -560,16 +566,22 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
     try:
         if action == "handoff":
             which = text.strip()
-
-            def mine():  # the signed-in user's own session, from their own memory
-                sid = which if SESSION_ID.fullmatch(which) else None
-                return saved_handoff(get_backend(ctx), query=None if sid else which or None, session_id=sid)
-
-            t, res = teams.share_handoff(user, team, mine)
+            sid = which if SESSION_ID.fullmatch(which) else ""
+            if not sid and not topic_words(which):  # sharing is never a guess: ask which one
+                t = teams.may_share(user, team)
+                rows = recent_sessions(get_backend(ctx))
+                if not rows:
+                    return "Error: No saved session to share; save one first."
+                return "\n".join([f"Which session should be shared with {t['name']}? Nothing was shared yet. "
+                                  "Your last sessions (id, date, goal):"]
+                                 + [f"{r['session_id']}  {iso_day(r['saved'])}  {r['goal']}" for r in rows])
+            # The signed-in user's own session, from their own memory.
+            t, res = teams.share_handoff(user, team, lambda: saved_handoff(get_backend(ctx), which, sid))
+            what = f"'{res['name']}', goal: {res['goal']}"
             if res["status"] == "unchanged":
-                return f"{t['name']} already has the latest version of '{res['name']}' ({res['session_id']})."
+                return f"{t['name']} already has the latest version of {what} (id {res['session_id']})."
             verb = "Updated" if res["status"] == "updated" else "Shared"
-            return f"{verb} handoff '{res['name']}' with {t['name']} (id {res['session_id']})."
+            return f"{verb} handoff {what}, with {t['name']} (id {res['session_id']})."
         if action == "handoffs":
             t, rows = teams.handoffs(user, team)
             names = teams.display_names(t["team_id"])

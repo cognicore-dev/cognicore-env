@@ -104,7 +104,7 @@ def test_team_handoffs_are_invisible_to_non_members_and_share_only_your_own_sess
     team_id = out.split("(id ")[1].split(")")[0]
     saved = json.loads(remote.cognicore_save_session(_ctx(ALICE), goal="Ship the private billing rewrite"))
     alice_session = saved["session_id"]
-    assert "Shared handoff" in remote.cognicore_team("handoff", _ctx(ALICE), team=team_id)
+    assert "Shared handoff" in remote.cognicore_team("handoff", _ctx(ALICE), team=team_id, text=alice_session)
     for ref in (team_id, "Alice's team"):
         for action in ("handoff", "handoffs", "resume", "unshare"):
             out = remote.cognicore_team(action, _ctx(BOB), team=ref, text=alice_session)

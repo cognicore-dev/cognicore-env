@@ -1192,22 +1192,49 @@ def resume_session(
     return out
 
 
-def saved_handoff(backend: Any, query: str | None = None,
-                  session_id: str | None = None) -> tuple[dict[str, Any], float] | None:
-    """``(handoff, saved at)`` of the session :func:`resume_session` picks for *query* or
-    *session_id* (else the latest), or None when there is no such session."""
-    picked = resume_session(backend, query=query, session_id=session_id, last_n_sessions=1, section="provenance")
-    try:
-        sid = json.loads(picked)["session_id"]
-    except (ValueError, KeyError, TypeError):  # no saved session: resume returned an error or a loose brief
-        return None
+_TOPIC_FILLER = _STOPWORDS | {"my", "our", "the", "a", "an", "of", "on", "in", "to", "is", "it", "we", "i", "sessions", "handoff", "one"}
+
+
+def topic_words(topic: str) -> list[str]:
+    """The words of *topic* that say which session is meant; empty for "my latest session"."""
+    words = [w.strip(".,;:!?\"'()[]`") for w in _RECENT.sub(" ", topic or "").lower().split()]
+    return [w for w in words if w and w not in _TOPIC_FILLER]
+
+
+def recent_sessions(backend: Any, limit: int = 5) -> list[dict[str, Any]]:
+    """The newest saved sessions: ``{"session_id", "saved", "goal"}``."""
     with contextlib.closing(backend._get_conn()) as conn:
-        row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
-        if row is None and session_id:  # stored under another id (synced before ids were kept)
-            row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
-    if row is None:
-        return None
-    return _load_handoff(backend, row), float(row["timestamp"] or 0.0)
+        rows = conn.execute("SELECT * FROM sessions ORDER BY timestamp DESC LIMIT ?", (limit,)).fetchall()
+    return [{"session_id": row["session_id"], "saved": float(row["timestamp"] or 0.0),
+             "goal": session_goal(_load_handoff(backend, row))} for row in rows]
+
+
+def session_goal(doc: dict[str, Any]) -> str:
+    """One line saying what a session was about: its goal, else its state, else its name."""
+    text = doc.get("goal") or doc.get("current_state") or (doc.get("provenance") or {}).get("session_name") or ""
+    text = " ".join(redact_secrets(str(text))[0].split())
+    return text if len(text) <= 140 else text[:139].rstrip() + "…"
+
+
+def saved_handoff(backend: Any, topic: str = "", session_id: str = "") -> tuple[dict[str, Any], float] | None:
+    """``(handoff, saved at)`` of the session with this id, or the one *topic* is about: every word of
+    the topic has to be in it, and the best and then newest match wins. None when there is no such
+    session: unlike :func:`resume_session`, this never falls back to another one."""
+    with contextlib.closing(backend._get_conn()) as conn:
+        if session_id:
+            rows = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchall()
+            if not rows:  # an id another store gave the same session (synced before ids were kept)
+                rows = conn.execute("SELECT * FROM sessions WHERE handoff_json LIKE ? ORDER BY timestamp DESC LIMIT 1",
+                                    (f'%"session_id": "{session_id}"%',)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM sessions ORDER BY timestamp DESC LIMIT 200").fetchall()
+    found = [(_load_handoff(backend, row), float(row["timestamp"] or 0.0)) for row in rows]
+    if session_id:
+        return found[0] if found else None
+    words = topic_words(topic)
+    patterns = [re.compile(r"(?<!\w)" + re.escape(w[:-1] if len(w) > 3 and w.endswith("s") else w)) for w in words]
+    matching = [f for f in found if patterns and all(p.search(handoff_text_for_matching(f[0])) for p in patterns)]
+    return max(matching, key=lambda f: _query_score(topic, f[0]), default=None)  # ties keep newest first
 
 
 def _resume_without_sessions(backend: Any, query: Optional[str], include_action_items: bool) -> str:

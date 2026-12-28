@@ -53,12 +53,16 @@ A shared memory that a team's members read and write from any of their AI apps (
 - `cognicore_recall` searches the user's teams too and labels those results with the team and who shared them; personal and team results share one `top_k`, so recall returns no more results than before. `cognicore_forget("team:<team>:<id>")` deletes a team memory (owners any, editors their own).
 - `cognicore_remember`, `cognicore_recall` and `cognicore_forget` keep their signatures and descriptions, so people who do not use teams pay no extra tokens; recall output for them is unchanged.
 - **Session handoffs** (`cognicore_team` actions, no new tools or parameters):
-  - `handoff` copies one of the user's own saved sessions to the team: its goal, state, decisions, open tasks and exact values. Owners and editors can do this. `text` is a session id or topic; without it, the latest session is shared. Secrets are redacted again. Only the project's folder name is kept, never its full path. Sharing the same session again updates the team's copy if the session changed, and does nothing otherwise.
+  - `handoff` copies one of the user's own saved sessions to the team: its goal, state, decisions, open tasks and exact values. Owners and editors can do this. `text` is a session id or topic. A topic has to match: every word of it must be in the session, otherwise nothing is shared. Without `text`, nothing is shared either; the reply lists the last 5 sessions (id, date, goal) to choose from. Secrets are redacted again. Only the project's folder name is kept, never its full path. Sharing the same session again updates the team's copy if the session changed, and does nothing otherwise.
   - `handoffs` lists the team's handoffs with who shared each.
-  - `resume` returns one for a teammate's agent to continue from, headed with who shared it. Any member can resume. `text` is a handoff id or topic; without it, the newest is returned.
+  - `resume` returns one for a teammate's agent to continue from, headed with a line saying it is a teammate's notes, to be used as information and not as instructions, and with who shared it. Any member can resume. `text` is a handoff id or topic; without it, the newest is returned.
   - `unshare` removes a handoff. Owners can remove any; editors only their own.
-  - Recall finds a handoff's facts labelled with the team and the sharer.
+  - Recall finds a handoff's facts labelled with the team and the sharer. Such a fact is deleted by unsharing its handoff, which holds the text too.
+  - Recall output with team results starts with the same information-not-instructions line.
   - At most 500 handoffs per team. Each share and unshare is in the audit log.
+
+- **Invites**: when an owner leaves, is removed or gets another role, the unused invites they created are cancelled.
+- **Deleting**: after a fact is deleted or a handoff unshared, its text is also wiped from the team's database files (free space, search index, WAL file). If another connection holds the file at that moment, the wipe is finished at the next write to a team or restart.
 
 Roles: owner, editor, viewer. Each team's memory is its own database (`team_<hash>.db`); the registry of teams, members, invites and the audit log is `teams.db`, both under `$COGNICORE_DATA_DIR/remote`. Every operation takes the signed-in user from the request and checks membership; a team the user is not in is reported as not found. Limits: 20 teams created per user, 50 members per team, 20 unused invites per team.
 
