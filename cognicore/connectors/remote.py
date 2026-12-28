@@ -548,13 +548,14 @@ def cognicore_forget(entry_id: Union[int, str], ctx: Context) -> str:
 
 @_tool("Manage a team", _WRITE)
 def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", category: str = "", name: str = "",
-                   code: str = "", role: str = "editor", member: str = "", your_name: str = "") -> str:
+                   code: str = "", role: str = "editor", member: str = "", your_name: str = "",
+                   section: str = "") -> str:
     """Team memory shared across members' AI apps. action: share (team, text; secrets redacted), create (name),
     invite (team, role: owner|editor|viewer; single-use code, 7 days), join (code), list, members (team),
     set_role (team, member, role), audit (team). your_name: shown to teammates. Memory search includes your teams.
     Session handoffs: handoff (team, text: id or topic of your saved session, secrets redacted; without text,
-    lists your last 5), handoffs (team), resume (team, text: a handoff's id or topic, else
-    the newest; a teammate's handoff to continue from), unshare (team, text: handoff id)."""
+    lists your last 5), handoffs (team), resume (team, text: a teammate's handoff id or topic, else the newest;
+    section: one part in full), unshare (team, text: handoff id)."""
     from cognicore.connectors.teams import SESSION_ID, TeamError
     from cognicore.memory.context_preservation import recent_sessions, saved_handoff, topic_words
 
@@ -589,7 +590,7 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
                              f"(shared by {names.get(h['shared_by'], h['shared_by'])})"
                              for h in rows) or f"No handoffs shared with {t['name']} yet."
         if action == "resume":
-            return teams.resume_handoff(user, team, text)
+            return teams.resume_handoff(user, team, text, section)
         if action == "unshare":
             return f"Unshared '{teams.unshare_handoff(user, team, text)}'."
         if action == "share":

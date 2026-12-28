@@ -423,12 +423,16 @@ class Teams:
         t = self._require(user, team)
         return t, self._handoff_rows(t["team_id"])
 
-    def resume_handoff(self, user: str, team: str, query: str = "") -> str:
+    def resume_handoff(self, user: str, team: str, query: str = "", section: str = "") -> str:
         """A teammate's shared handoff to continue from: the one with id *query*, else the best
-        match for it, else the newest. Any member."""
+        match for it, else the newest; or one *section* of it in full. Any member."""
         from cognicore.memory.context_preservation import resume_session
+        from cognicore.memory.handoff import SECTIONS
 
         t = self._require(user, team)
+        section = (section or "").strip().lower()
+        if section and section not in (*SECTIONS, "all"):
+            raise TeamError(f"section must be one of: all, {', '.join(SECTIONS)}.")
         shared = {h["session_id"]: h for h in self._handoff_rows(t["team_id"])}
         if not shared:
             return f"No handoffs shared with {t['name']} yet."
@@ -443,7 +447,11 @@ class Teams:
             primary = shared.get(json.loads(picked)["session_id"])
         except (ValueError, KeyError, TypeError):
             primary = None
-        brief = resume_session(backend, query=None if session_id else query or None, session_id=session_id)
+        same_name = [x for x in self.teams_for(user) if x["name"].lower() == t["name"].lower()]
+        ref = t["name"] if len(same_name) == 1 else t["team_id"]
+        brief = resume_session(backend, query=None if session_id else query or None, session_id=session_id,
+                               section=section or None,
+                               fetch_with=f"cognicore_team(action='resume', team={ref!r}, text='{{session_id}}', section=<name>)")
         if primary is None:
             return f"{RESUME_NOTE}\nTeam {t['name']}:\n{brief}"
         names = self.display_names(t["team_id"])

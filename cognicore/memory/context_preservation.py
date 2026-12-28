@@ -922,12 +922,12 @@ def _relevant_experiences(backend: Any, query: str, environment: Any, top_k: int
 
 def _render(fmt: str, included: Dict[str, Any], omitted: Dict[str, int], provenance: Dict[str, Any],
             environment: Dict[str, Any], max_tokens_applied: Optional[int] = None,
-            preface: Sequence[str] = ()) -> str:
+            preface: Sequence[str] = (), fetch_with: str = "") -> str:
     more = ""
     if omitted:
         counts = ", ".join(f"{n} {s}" for s, n in omitted.items())
-        more = (f"More available ({counts}): cognicore_resume_session("
-                f"session_id='{provenance.get('session_id')}', section=<name>)")
+        fetch = (fetch_with or "cognicore_resume_session(session_id='{session_id}', section=<name>)")
+        more = f"More available ({counts}): {fetch.replace('{session_id}', str(provenance.get('session_id')))}"
     if fmt == "json":
         doc = {"schema": SCHEMA_VERSION, "provenance": provenance,
                **({"project_context": list(preface)} if preface else {}), **included}
@@ -1032,6 +1032,7 @@ def resume_session(
     environment: Any = None,
     project: Optional[str] = None,
     curated: Optional[Dict[str, Any]] = None,
+    fetch_with: str = "",
 ) -> str:
     """
     TOOL 3: cognicore_resume_session
@@ -1046,6 +1047,9 @@ def resume_session(
     ``curated`` is the project context (:mod:`cognicore.project_context`). It
     comes first, within its own share of the budget, and its goal replaces the
     session's guessed one; session decisions it already states are not repeated.
+
+    ``fetch_with`` is the call that fetches what did not fit, with ``{session_id}`` in it, for a
+    *backend* that is not the reader's own memory (a team's).
     """
     fmt = "json" if str(format).lower() == "json" else "text"
     if section and section not in SECTIONS and section != "all":
@@ -1166,7 +1170,7 @@ def resume_session(
     def render(inc: Dict[str, Any], om: Dict[str, int]) -> str:
         return _render(fmt, inc, om, provenance, env_saved if fmt == "json" else {},
                        max_tokens_applied=budget if max_tokens and budget != max_tokens else None,
-                       preface=preface)
+                       preface=preface, fetch_with=fetch_with)
 
     cost = json_cost if fmt == "json" else text_cost
     fixed = TokenBudget.estimate_tokens(render({}, {})) + 30
