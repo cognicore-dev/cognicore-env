@@ -1,7 +1,7 @@
 ---
 name: never-twice
-description: Use before any task that changes something (writing or editing code or config, installing packages, running tests, builds, migrations, commits or deploys) to check lessons from past mistakes, and whenever the user corrects you or a command fails, to record the lesson so it is never repeated.
-version: 1.0.2
+description: Use this skill (1) the moment a command or tool fails, is missing (command not found, not installed) or needs a workaround, even in a tiny task and even if you already found another way, to record the lesson BEFORE your final answer (not when a command was only blocked by a permission or sandbox rule); (2) whenever the user corrects you; (3) before writing or running code, installing packages, running tests, builds, migrations, commits or deploys, to check lessons from past mistakes first.
+version: 1.0.3
 metadata:
   openclaw:
     requires:
@@ -12,7 +12,7 @@ metadata:
 
 # Never Twice
 
-You learn from mistakes and never repeat them. Lessons are stored by the `cognicore` command and checked before you act.
+You check past mistakes before you act. Lessons are stored by the `cognicore` command.
 
 ## Before you act
 
@@ -43,9 +43,19 @@ Run:
     cognicore lesson add --mistake "<what went wrong>" --fix "<what works>" --why "<the reason>" --when "<the situation, in general words>"
 
 - Always include `--why`. One lesson per mistake, each field one sentence.
+- Other agents (Claude Code, Codex, Cursor) read the same lessons: in `--fix`, name a command or library that works
+  anywhere ("read JSON with node or python"), not a tool only you have ("use the Read tool").
 - `--when` names the situation broadly ("installing or adding packages", "writing dates"), so the lesson is found next time even when the task is worded differently.
 - Add `--scope global` only for lessons that apply in every project; the default is this project.
 - Recording the same lesson again is fine: it is merged and counted, not duplicated.
+
+## Don't record
+
+- a command that a permission prompt, permission rule or sandbox blocked: that is the user's setting, not a mistake
+- a typo or one-off slip you corrected at once
+- anything that wouldn't help with a different task later
+
+If nothing went wrong, record nothing and don't mention lessons.
 
 ## Never
 
