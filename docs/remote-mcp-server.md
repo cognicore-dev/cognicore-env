@@ -59,6 +59,18 @@ A shared memory that a team's members read and write from any of their AI apps (
   - `unshare` removes a handoff. Owners can remove any; editors only their own.
   - Recall finds a handoff's facts labelled with the team and the sharer.
   - At most 500 handoffs per team. Each share and unshare is in the audit log.
+- **Shared facts stay current.** `share` merges facts the way `cognicore_remember` does (`cognicore/memory/consolidate.py`):
+  - A fact the team already has is not stored again. The reply names the existing id, and nothing is added to the audit log.
+  - A fact whose values changed ("Staging runs on port 8000" → "… 8100") replaces the old one, whoever shared it. The old fact is kept but marked replaced. Recall shows the new version in its place, or the old one labelled outdated (with the replacement's `team:` id) when only the old one matches.
+  - Names and identifiers never count as changed values, so "ticket ENG-4127" and "ticket ENG-4128" stay two facts.
+- **`recall`** (`team`, `text`: the query, optional `category`) searches one team's memory only: not the user's other teams, and not their personal memory. Any member can use it.
+- **`news`** (`team`, or empty for all the user's teams) lists what teammates did since the user's last look:
+  - facts shared, in their current version and marked `[updated]` when they replaced one;
+  - handoffs shared or updated;
+  - people who joined, left or were removed.
+  - The user's own actions are left out. At most 10 are listed per team, and the rest are counted. Asking counts as a look, so the same updates are not listed again. The first time, the newest are listed.
+  - Each member's last look is stored in `teams.db` (`seen`). It is removed when they leave or the team is deleted.
+- Where the `teams` toolset is offered, `cognicore_resume_session` (text format) ends with one line naming the user's teams that have updates, such as "Team updates since your last look: Acme (3)." It only counts them, and marks nothing as seen. People in no team, and servers without team tools, see no change.
 
 Roles: owner, editor, viewer. Each team's memory is its own database (`team_<hash>.db`); the registry of teams, members, invites and the audit log is `teams.db`, both under `$COGNICORE_DATA_DIR/remote`. Every operation takes the signed-in user from the request and checks membership; a team the user is not in is reported as not found. Limits: 20 teams created per user, 50 members per team, 20 unused invites per team.
 

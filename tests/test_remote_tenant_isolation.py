@@ -120,6 +120,23 @@ def test_team_handoffs_are_invisible_to_non_members_and_share_only_your_own_sess
     assert "billing" not in remote.cognicore_recall("private billing rewrite", _ctx(BOB))
 
 
+def test_team_recall_and_news_show_a_team_only_to_its_members():
+    """Searching one team, or asking what changed in it, gives a non-member nothing, by name or by id,
+    and a member's news never includes a team they are not in or anyone's personal memory."""
+    out = remote.cognicore_team("create", _ctx(ALICE), name="Alice's team")
+    team_id = out.split("(id ")[1].split(")")[0]
+    remote.cognicore_team("share", _ctx(ALICE), team=team_id, text="The private launch date is March 3")
+    remote.cognicore_remember("My private salary review is in May", _ctx(ALICE))
+    for ref in (team_id, "Alice's team"):
+        for action in ("recall", "news"):
+            out = remote.cognicore_team(action, _ctx(BOB), team=ref, text="private launch")
+            assert out == "Error: No team by that name or id among your teams.", (action, out)
+    remote.cognicore_team("create", _ctx(BOB), name="Bob's team")
+    assert "launch" not in remote.cognicore_team("news", _ctx(BOB))
+    assert remote.cognicore_team("recall", _ctx(BOB), team="Bob's team", text="private launch") == "(none in Bob's team)"
+    assert "salary" not in remote.cognicore_team("recall", _ctx(ALICE), team=team_id, text="private salary review")
+
+
 def test_document_upload_link_only_writes_to_its_own_account(monkeypatch):
     """An upload link names one account; it cannot be turned into another account's upload."""
     from fastapi.testclient import TestClient

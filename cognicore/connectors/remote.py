@@ -578,9 +578,11 @@ def cognicore_forget(entry_id: Union[int, str], ctx: Context) -> str:
 @_tool("Manage a team", _WRITE)
 def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", category: str = "", name: str = "",
                    code: str = "", role: str = "editor", member: str = "", your_name: str = "") -> str:
-    """Team memory shared across members' AI apps. action: share (team, text; secrets redacted), create (name),
-    invite (team, role: owner|editor|viewer; single-use code, 7 days), join (code), list, members (team),
-    set_role (team, member, role), audit (team). your_name: shown to teammates. Memory search includes your teams.
+    """Team memory shared across members' AI apps. action: share (team, text; secrets redacted; a repeated fact
+    is kept once, a changed value replaces the old one), create (name), invite (team, role: owner|editor|viewer;
+    single-use code, 7 days), join (code), list, members (team), set_role (team, member, role), audit (team).
+    your_name: shown to teammates. Memory search includes your teams; recall (team, text: query) searches one team.
+    news (team, else all your teams): what teammates shared since your last look.
     Session handoffs: handoff (team, text: id or topic of your saved session, else the latest; copies its
     handoff to the team, secrets redacted), handoffs (team), resume (team, text: a handoff's id or topic, else
     the newest; a teammate's handoff to continue from), unshare (team, text: handoff id)."""
@@ -619,10 +621,22 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
             if not text.strip():
                 return "Error: give the text to share."
             facts = [(fact, category or auto_categorize(fact)[0]) for fact in decompose(text)]
-            t, ids, redacted = teams.share(user, team, facts)
+            t, results, redacted = teams.share_facts(user, team, facts)
             note = f"; {redacted} secret(s) redacted" if redacted else ""
-            refs = ",".join("team:%s:%s" % (t["team_id"], i) for i in ids)
-            return f"Shared {len(ids)} fact(s) with {t['name']} (ids={refs}{note})"
+            ref = f"team:{t['team_id']}:"
+            refs = ",".join(ref + r["id"] for r in results)
+            merged = [f"{ref}{r['id']} was already in team memory" if r["action"] == "duplicate"
+                      else f"{ref}{r['id']} replaces {ref}{r['replaces']}"
+                      for r in results if r["action"] != "stored"]
+            res = f"Shared {len(results)} fact(s) with {t['name']} (ids={refs}{note})"
+            return res + (". " + "; ".join(merged) + "." if merged else "")
+        if action == "recall":
+            if not text.strip():
+                return "Error: give the text to search for."
+            t, hits = teams.search_team(user, team, text, category=category or None)
+            return _team_hits_text(t, hits, teams) or f"(none in {t['name']})"
+        if action == "news":
+            return _news_text(teams, teams.news(user, team))
         if action == "create":
             t = teams.create(user, name, your_name)
             return f"Created team {t['name']} (id {t['team_id']}). You are its owner."
@@ -646,8 +660,75 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
                              for r in rows) or "Empty."
     except TeamError as e:
         return f"Error: {e}"
-    return ("Error: action must be share, create, invite, join, list, members, set_role, audit, "
+    return ("Error: action must be share, recall, news, create, invite, join, list, members, set_role, audit, "
             "handoff, handoffs, resume or unshare.")
+
+
+def _team_hits_text(t: dict, hits: list, teams) -> str:
+    """Results from one team's memory, in recall's layout."""
+    if not hits:
+        return ""
+    names = teams.display_names(t["team_id"])
+    lines = [f"Found {len(hits)} memories in team {t['name']}:"]
+    for _, r in hits:
+        sharer = (r.entry.metadata or {}).get("shared_by", "")
+        day = iso_day(r.entry.timestamp) if getattr(r.entry, "timestamp", None) else ""
+        lines.append(f"  [{max(0.0, min(1.0, r.score)):.2f}] {r.entry.text} (shared by {names.get(sharer, sharer)}, "
+                     f"{r.entry.category}{', ' + day if day else ''}) #team:{t['team_id']}:{r.entry.entry_id}")
+    return "\n".join(lines)
+
+
+def _news_text(teams, found: list) -> str:
+    """Teams.news results as text: per team, the newest updates from teammates and how many more."""
+    from cognicore.connectors.teams import MEMBER_ACTIONS
+
+    blocks = []
+    for t, since, items, total in found:
+        if not total:
+            blocks.append(f"Team {t['name']}: nothing new since {iso_day(since)}." if since
+                          else f"Team {t['name']}: nothing shared by teammates yet.")
+            continue
+        names = teams.display_names(t["team_id"])
+        lines = [f"Team {t['name']}: {total} update(s) since {iso_day(since)}" if since
+                 else f"Team {t['name']}: the newest of {total} update(s)"]
+        for i in items:
+            who, day = names.get(i["by"], i["by"]), iso_day(i["ts"])
+            if i["kind"] == "fact":
+                text = i["text"] if len(i["text"]) <= 300 else i["text"][:297] + "..."
+                lines.append(f"  - {'[updated] ' if i['updated'] else ''}{text} ({who}, {day}) #{i['ref']}")
+            elif i["kind"] == "handoff":
+                origin = f" from {i['agent']}" if i.get("agent") else ""
+                lines.append(f"  - {'Updated' if i['updated'] else 'New'} handoff '{i['text']}'{origin} "
+                             f"({who}, {day}) id {i['ref']}")
+            elif i["action"] == "remove":
+                lines.append(f"  - {who} removed {names.get(i['text'], i['text'])} ({day})")
+            else:
+                lines.append(f"  - {who} {MEMBER_ACTIONS.get(i['action'], i['action'])} the team ({day})")
+        if total > len(items):
+            lines.append(f"  ... and {total - len(items)} more")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks) or "No teams."
+
+
+def _team_news_note(ctx: Context | None) -> str:
+    """A line naming the user's teams that have updates from teammates since their last look.
+
+    Only where this server offers team tools and the user is in a team; it reads counts and
+    marks nothing seen."""
+    tools = getattr(getattr(mcp, "_tool_manager", None), "_tools", {})
+    if "cognicore_team" not in tools:
+        return ""
+    user = _authenticated_user(ctx)
+    if not user or not (_team_registry is not None or (_data_dir() / "teams.db").exists()):
+        return ""
+    try:
+        counts = [(t["name"], total) for t, _, _, total in _teams().news(user, mark=False) if total]
+    except Exception:  # noqa: BLE001 - a team problem must never break a resume
+        return ""
+    if not counts:
+        return ""
+    listed = ", ".join(f"{name} ({n})" for name, n in counts)
+    return f"\n\nTeam updates since your last look: {listed}. The team news action lists them."
 
 
 @_tool("Leave or remove from a team", _DELETE)
@@ -906,7 +987,7 @@ def cognicore_resume_session(
     )
     # Not appended to JSON output, which a caller may parse.
     if format != "json":
-        res += _empty_account_note(ctx, backend)
+        res += _empty_account_note(ctx, backend) + _team_news_note(ctx)
     return res
 
 

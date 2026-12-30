@@ -18,10 +18,16 @@ audit log. Text shared to a team has secrets redacted first.
 Members can also share a saved session handoff (goal, state, decisions, open tasks, exact values),
 so a teammate's agent, in any app, continues the work where the sharer's agent left it.
 
+Shared facts are merged like personal ones (cognicore.memory.consolidate): a repeat is not
+stored again, and a changed value replaces the old fact, so the team sees one current version
+whoever shared each. Each member's last look at a team is recorded, so they can be shown what
+teammates shared since (``news``); a team can also be searched on its own (``search_team``).
+
 Ids of team memories in recall look like ``team:<team_id>:<entry_id>``.
 """
 
 import contextlib
+import copy
 import hashlib
 import json
 import re
@@ -38,6 +44,8 @@ MAX_OWNED_TEAMS = 20
 MAX_MEMBERS = 50
 MAX_OPEN_INVITES = 20
 MAX_HANDOFFS = 500
+MAX_NEWS = 10  # updates listed per team; the rest are counted
+MEMBER_ACTIONS = {"join": "joined", "leave": "left", "remove": "removed"}
 NAME_CHARS = 60
 SESSION_ID = re.compile(r"sess_[0-9]{8}_[0-9]{6}_[0-9a-f]{8}")
 
@@ -75,6 +83,8 @@ class Teams:
                     team_id TEXT NOT NULL, ts REAL NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
                     detail TEXT DEFAULT '');
                 CREATE INDEX IF NOT EXISTS idx_audit_team ON audit(team_id, ts);
+                CREATE TABLE IF NOT EXISTS seen (
+                    team_id TEXT NOT NULL, user_id TEXT NOT NULL, ts REAL NOT NULL, PRIMARY KEY (team_id, user_id));
             """)
 
     @contextlib.contextmanager
@@ -232,6 +242,7 @@ class Teams:
             if row["role"] == "owner" and self._owners(conn, t["team_id"]) == 1:
                 raise TeamError("The last owner cannot leave; make someone else owner, or delete the team.")
             conn.execute("DELETE FROM members WHERE team_id = ? AND user_id = ?", (t["team_id"], member))
+            conn.execute("DELETE FROM seen WHERE team_id = ? AND user_id = ?", (t["team_id"], member))
             self._audit(conn, t["team_id"], user, "leave" if member == user else "remove", member)
         return t["name"]
 
@@ -239,7 +250,7 @@ class Teams:
         """Delete the team, its members, invites, audit log and shared memory. Owners only."""
         t = self._require(user, team, "owner")
         with self._conn() as conn:
-            for table in ("members", "invites", "audit", "teams"):
+            for table in ("members", "invites", "audit", "seen", "teams"):
                 conn.execute(f"DELETE FROM {table} WHERE team_id = ?", (t["team_id"],))  # nosec B608 - fixed names
         _erase(self._db_path(t["team_id"]))
         return t["name"]
@@ -256,34 +267,70 @@ class Teams:
     def share(self, user: str, team: str, facts: List[Tuple[str, str]]) -> Tuple[Dict[str, Any], List[str], int]:
         """Store (text, category) facts in the team's memory. Editors and owners.
 
-        Returns (team, entry ids, secrets redacted)."""
+        Returns (team, entry ids, secrets redacted); see share_facts for what each id is."""
+        t, results, redacted = self.share_facts(user, team, facts)
+        return t, [r["id"] for r in results], redacted
+
+    def share_facts(self, user: str, team: str,
+                    facts: list[tuple[str, str]]) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+        """Store (text, category) facts in the team's memory, merged like personal facts. Editors and owners.
+
+        Returns (team, [{"id", "action", "replaces"}], secrets redacted). action is "stored",
+        "duplicate" (id is the fact already in team memory; nothing was written) or "updated"
+        (the fact replaces "replaces", which may be a teammate's: a team holds one current version)."""
         from cognicore.memory import MemoryEntry, MemoryScope
+        from cognicore.memory.consolidate import remember as store_fact
         from cognicore.memory.redact import redact_secrets
 
         t = self._require(user, team, "owner", "editor")
         backend = self.backend(t["team_id"])
-        ids, redacted = [], 0
+        results, redacted = [], 0
         for text, category in facts:
             clean, n = redact_secrets(text)
             redacted += n
-            ids.append(str(backend.store(MemoryEntry(
+            entry_id, action, replaced = store_fact(backend, MemoryEntry(
                 text=clean, category=category, scope=MemoryScope.GLOBAL, memory_type="semantic",
-                metadata={"shared_by": user, "team_id": t["team_id"]}, source_agent=user))))
-        with self._conn() as conn:
-            self._audit(conn, t["team_id"], user, "share", f"{len(ids)} memories: ids {','.join(ids)}")
-        return t, ids, redacted
+                metadata={"shared_by": user, "team_id": t["team_id"]}, source_agent=user))
+            results.append({"id": entry_id, "action": action, "replaces": replaced})
+        written = [r for r in results if r["action"] != "duplicate"]
+        if written:
+            replaced = [f"{r['id']} replaces {r['replaces']}" for r in written if r["action"] == "updated"]
+            detail = f"{len(written)} memories: ids {','.join(r['id'] for r in written)}"
+            with self._conn() as conn:
+                self._audit(conn, t["team_id"], user, "share", detail + ("; " + ", ".join(replaced) if replaced else ""))
+        return t, results, redacted
+
+    def _search_one(self, t: dict[str, Any], query: str, top_k: int, category: str | None) -> list:
+        """[(team, SearchResult)] from one team, an updated fact shown in its current version."""
+        from cognicore.memory.compact_recall import prefer_current
+
+        backend = self.backend(t["team_id"])
+        out = []
+        for r in prefer_current(backend.search(query=query, top_k=top_k, category=category), None, backend):
+            if r.entry.invalidated_by:  # its label names the replacement by a team id, as recall shows ids
+                entry = copy.copy(r.entry)
+                entry.text = entry.text.replace("[outdated: replaced by id=",
+                                                f"[outdated: replaced by id=team:{t['team_id']}:", 1)
+                r = type(r)(entry=entry, score=r.score, source=r.source)
+            out.append((t, r))
+        return out
 
     def search(self, user: str, query: str, top_k: int = 5, category: Optional[str] = None):
         """[(team, SearchResult)] from every team the user is in, best first."""
         found = []
         for t in self.teams_for(user):
             try:
-                results = self.backend(t["team_id"]).search(query=query, top_k=top_k, category=category)
+                found += self._search_one(t, query, top_k, category)
             except Exception:
                 continue
-            found += [(t, r) for r in results]
         found.sort(key=lambda tr: tr[1].score, reverse=True)
         return found[:top_k]
+
+    def search_team(self, user: str, team: str, query: str, top_k: int = 5,
+                    category: str | None = None) -> tuple[dict[str, Any], list]:
+        """(team, [(team, SearchResult)]) from that one team's memory only. Any member."""
+        t = self._require(user, team)
+        return t, self._search_one(t, query, max(1, min(int(top_k or 5), 20)), category)
 
     def forget(self, user: str, team_id: str, entry_id: str) -> bool:
         """Delete a team memory: owners any, editors only those they shared."""
@@ -418,6 +465,70 @@ class Teams:
         with self._conn() as conn:
             rows = conn.execute("SELECT user_id, name FROM members WHERE team_id = ?", (team_id,)).fetchall()
         return {r["user_id"]: (r["name"] or r["user_id"]) for r in rows}
+
+    # --- what teammates shared since your last look ------------------------------------------
+
+    def _updates(self, t: dict[str, Any], user: str, since: float, limit: int) -> tuple[list[dict[str, Any]], int]:
+        """Teammates' updates to team *t* after *since*, newest first: (at most *limit*, how many in all).
+
+        Facts in their current version (a fact replaced since is left out for its replacement),
+        handoffs shared or updated, and people joining or leaving. The user's own are left out."""
+        items: list[dict[str, Any]] = []
+        backend = self.backend(t["team_id"])
+        # Shared facts only: a handoff's own rows carry the id of a session in this memory.
+        facts = ("FROM memory_entries WHERE timestamp > ? AND invalidated_by IS NULL AND source_agent != ? "
+                 "AND session_id NOT IN (SELECT session_id FROM sessions)")
+        with contextlib.closing(backend._get_conn()) as conn:
+            total = conn.execute(f"SELECT COUNT(*) {facts}", (since, user)).fetchone()[0]  # nosec B608 - fixed SQL
+            rows = conn.execute(f"SELECT entry_id, text, timestamp, source_agent, supersedes {facts} "  # nosec B608
+                                "ORDER BY timestamp DESC LIMIT ?", (since, user, limit)).fetchall()
+        items += [{"kind": "fact", "ts": r["timestamp"], "by": r["source_agent"], "text": r["text"],
+                   "ref": f"team:{t['team_id']}:{r['entry_id']}", "updated": bool(r["supersedes"])} for r in rows]
+        with self._conn() as conn:
+            events = conn.execute("SELECT ts, actor, action, detail FROM audit WHERE team_id = ? AND ts > ? "
+                                  "AND actor != ? AND action IN ('handoff', 'join', 'leave', 'remove') "
+                                  "ORDER BY ts DESC", (t["team_id"], since, user)).fetchall()
+        shared = {h["session_id"]: h for h in self._handoff_rows(t["team_id"])} if events else {}
+        listed = set()
+        for e in events:
+            if e["action"] == "handoff":  # detail: "<stored|updated> <session id>"
+                status, _, session_id = (e["detail"] or "").partition(" ")
+                h = shared.get(session_id)
+                if h is None or session_id in listed:  # unshared since, or an older update of one listed
+                    continue
+                listed.add(session_id)
+                items.append({"kind": "handoff", "ts": e["ts"], "by": e["actor"], "text": h["name"] or session_id,
+                              "ref": session_id, "updated": status == "updated", "agent": h["agent"]})
+            else:
+                items.append({"kind": "member", "ts": e["ts"], "by": e["actor"], "action": e["action"],
+                              "text": e["detail"] if e["action"] == "remove" else ""})
+        total += len(items) - len(rows)
+        items.sort(key=lambda i: i["ts"], reverse=True)
+        return items[:limit], total
+
+    def news(self, user: str, team: str = "", mark: bool = True) -> list[tuple[dict[str, Any], float, list, int]]:
+        """What teammates shared since the user last looked: [(team, since, updates, how many)].
+
+        One team when *team* is given, else every team the user is in. Since is 0.0 the first time,
+        when the newest are listed. With *mark*, this counts as a look, so they are not listed again."""
+        targets = [self._require(user, team)] if (team or "").strip() else self.teams_for(user)
+        now = time.time()  # before reading, so nothing shared meanwhile is marked seen unread
+        with self._conn() as conn:
+            seen = {r["team_id"]: r["ts"] for r in conn.execute(
+                "SELECT team_id, ts FROM seen WHERE user_id = ?", (user,))}
+        out = []
+        for t in targets:
+            since = seen.get(t["team_id"], 0.0)
+            try:
+                items, total = self._updates(t, user, since, MAX_NEWS if mark else 0)
+            except sqlite3.Error:
+                continue
+            out.append((t, since, items, total))
+        if mark and out:
+            with self._conn() as conn:
+                conn.executemany("INSERT OR REPLACE INTO seen (team_id, user_id, ts) VALUES (?, ?, ?)",
+                                 [(t["team_id"], user, now) for t, *_ in out])
+        return out
 
 
 def _erase(db: Path) -> None:
