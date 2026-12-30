@@ -94,7 +94,7 @@ class Teams:
     def backend(self, team_id: str):
         from cognicore.memory import SQLiteMemoryBackend
 
-        return SQLiteMemoryBackend(str(self._db_path(team_id)), provider=self.provider)
+        return SQLiteMemoryBackend(str(self._db_path(team_id)), provider=self.provider, embed_in_background=True)
 
     def _audit(self, conn, team_id: str, actor: str, action: str, detail: str = "") -> None:
         conn.execute("INSERT INTO audit (team_id, ts, actor, action, detail) VALUES (?, ?, ?, ?, ?)",
@@ -438,8 +438,9 @@ def _erase(db: Path) -> None:
                                               "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'memory_fts%'")]
         for table in tables:  # memory_entries' delete trigger empties its search index too
             conn.execute(f'DELETE FROM "{table}"')  # nosec B608 - names from sqlite_master
-    with contextlib.closing(sqlite3.connect(db, timeout=10)) as conn:
-        conn.execute("VACUUM")  # reclaims the space so deleted text is not left in free pages
+    from cognicore.utils.sqlite import vacuum_and_wipe
+
+    vacuum_and_wipe(db)  # so deleted text is not left in free pages or past the end of the file
 
 
 def blend_scores(query: str, items: List[Any], texts: List[str], scores: List[float]) -> List[float]:

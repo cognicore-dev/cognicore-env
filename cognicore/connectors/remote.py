@@ -4,6 +4,8 @@ import os
 import re
 import hashlib
 import sqlite3
+import sys
+import threading
 from pathlib import Path
 from fastapi import FastAPI, Request, HTTPException, Depends
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -225,28 +227,51 @@ def _get_shared_provider():
     global _shared_provider, _provider_checked
     if not _provider_checked:
         _provider_checked = True
-        if os.environ.get("COGNICORE_USE_SEMANTIC", "1") != "0":
-            try:
-                from cognicore.memory.providers.sentence_transformers import SentenceTransformerProvider
-                _shared_provider = SentenceTransformerProvider()
-                print("[SEMANTIC] Enabled SentenceTransformerProvider in remote server")
-            except ImportError:
-                print("[SEMANTIC] sentence-transformers not installed, using BM25 FTS5 only")
-            except Exception as e:
-                print(f"[SEMANTIC] Failed to initialize SentenceTransformerProvider: {e}")
+        from cognicore.memory import providers
+
+        _shared_provider = providers.default_provider()  # COGNICORE_EMBEDDINGS; None = keyword search
+        if _shared_provider is not None:
+            print(f"[SEMANTIC] Enabled {type(_shared_provider).__name__}", file=sys.stderr)
+        else:
+            print("[SEMANTIC] No embedding provider, using BM25 FTS5 only", file=sys.stderr)
+            _download_model_in_background(providers)
     return _shared_provider
+
+
+def _download_model_in_background(providers) -> None:
+    """An installed light provider whose model is missing: fetch it once, off the request path.
+
+    Searches use keywords meanwhile; backends opened after the download get embeddings,
+    and older memories are embedded a batch per search. COGNICORE_EMBEDDINGS_DOWNLOAD=0
+    turns this off (then run `cognicore models download`).
+    """
+    if os.environ.get("COGNICORE_EMBEDDINGS_DOWNLOAD", "1").strip() == "0" or "pytest" in sys.modules:
+        return
+    name = providers.missing_model()
+    if name is None:
+        return
+
+    def fetch():
+        global _shared_provider
+        try:
+            _shared_provider = providers.download(name)
+            print(f"[SEMANTIC] Downloaded the {name} model; embeddings are on", file=sys.stderr)
+        except Exception as exc:  # offline or blocked: keyword search keeps working
+            print(f"[SEMANTIC] Could not download the {name} model: {exc}", file=sys.stderr)
+
+    threading.Thread(target=fetch, name="cognicore-model-download", daemon=True).start()
 
 def get_backend(ctx: Optional[Context] = None):
     """Dynamically resolve the backend for the current request context or local stdio."""
     db_env = os.environ.get("COGNICORE_DB_PATH")
     if db_env:
         from cognicore.memory import SQLiteMemoryBackend
-        return SQLiteMemoryBackend(db_env, provider=_get_shared_provider())
+        return SQLiteMemoryBackend(db_env, provider=_get_shared_provider(), embed_in_background=True)
 
     if ctx is None or not getattr(ctx, "request_context", None):
         db_path = get_db_path_for_user("local_claude_code")
         from cognicore.memory import SQLiteMemoryBackend
-        return SQLiteMemoryBackend(db_path, provider=_get_shared_provider())
+        return SQLiteMemoryBackend(db_path, provider=_get_shared_provider(), embed_in_background=True)
 
     try:
         user_id = get_user_id(ctx.request_context)
@@ -255,7 +280,7 @@ def get_backend(ctx: Optional[Context] = None):
         db_path = get_db_path_for_user("local_claude_code")
 
     from cognicore.memory import SQLiteMemoryBackend
-    return SQLiteMemoryBackend(db_path, provider=_get_shared_provider())
+    return SQLiteMemoryBackend(db_path, provider=_get_shared_provider(), embed_in_background=True)
 
 from cognicore.memory import MemoryEntry, MemoryScope
 from cognicore.memory.decompose import decompose
@@ -412,8 +437,11 @@ def cognicore_remember(text: str, ctx: Context, category: str = "", scope: str =
     except ValueError:
         return "Error: scope must be 'user' or 'project'."
 
+    from cognicore.memory.consolidate import remember as store_fact
+
     facts = decompose(text)
     ids = []
+    notes = []  # facts that repeated or updated a saved one
     cats_detected = set()
     for fact in facts:
         # Auto-categorize if no category provided
@@ -430,13 +458,20 @@ def cognicore_remember(text: str, ctx: Context, category: str = "", scope: str =
             scope_id="",
             memory_type="semantic"
         )
-        ids.append(str(backend.store(entry)))
+        entry_id, action, replaced = store_fact(backend, entry)
+        ids.append(entry_id)
+        if action == "duplicate":
+            notes.append(f"id={entry_id} was already saved")
+        elif action == "updated":
+            notes.append(f"id={entry_id} replaces id={replaced}")
 
     cat_str = ",".join(sorted(cats_detected))
     if len(ids) == 1:
         res = f"Stored 1 fact (id={ids[0]}, cat={cat_str})"
     else:
         res = f"Stored {len(ids)} facts (ids={','.join(ids)}, cats={cat_str})"
+    if notes:
+        res += ". " + "; ".join(notes) + "."
     return res
 
 
@@ -1923,7 +1958,7 @@ async def sync_history_put(request: Request):
 def _sync_backend(request: Request):
     from cognicore.memory import SQLiteMemoryBackend
 
-    return SQLiteMemoryBackend(get_db_path_for_user(get_user_id(request)), provider=_get_shared_provider())
+    return SQLiteMemoryBackend(get_db_path_for_user(get_user_id(request)), provider=_get_shared_provider(), embed_in_background=True)
 
 
 @app.put("/sync/sessions")
@@ -2060,7 +2095,7 @@ async def document_upload(request: Request, name: str = ""):
         raise HTTPException(status_code=401, detail="This upload link was already used. Ask for a new one.")
     from cognicore.memory import SQLiteMemoryBackend
 
-    backend = SQLiteMemoryBackend(get_db_path_for_user(claims["sub"]), provider=_get_shared_provider())
+    backend = SQLiteMemoryBackend(get_db_path_for_user(claims["sub"]), provider=_get_shared_provider(), embed_in_background=True)
     try:
         body = await asyncio.to_thread(_add_or_queue, backend, bytes(data), name or "document")
     except DocumentError as e:
