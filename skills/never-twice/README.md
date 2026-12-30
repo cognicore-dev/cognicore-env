@@ -1,6 +1,6 @@
 # Never Twice
 
-**Your agent never repeats a mistake.** Correct it once ("no, we use pnpm here, npm breaks our lockfile") and next time it checks that lesson before acting, and tells you it did.
+**Your agents check past mistakes before they act.** Correct one once ("no, we use pnpm here, npm breaks our lockfile") and next time it checks that lesson before acting, and tells you it did. Agents on the same computer share the lessons.
 
 Other self-improving skills write lessons down. Never Twice makes sure they're used: before a task, the agent checks only the few lessons that match it.
 
@@ -16,10 +16,31 @@ Other self-improving skills write lessons down. Never Twice makes sure they're u
 
 ## Install
 
+First install the `cognicore` command:
+
 ```bash
 pipx install "cognicore-env>=0.13"       # or: uv tool install "cognicore-env>=0.13"
+```
+
+**OpenClaw**
+
+```bash
 openclaw skills install @cognicore-dev/never-twice
 ```
+
+**Claude Code:** save [`SKILL.md`](https://raw.githubusercontent.com/cognicore-dev/cognicore-env/main/skills/never-twice/SKILL.md) as `~/.claude/skills/never-twice/SKILL.md`, then start a new chat.
+
+**Codex** needs two steps:
+
+1. Save the same file as `~/.agents/skills/never-twice/SKILL.md`.
+2. **Add these lines to `AGENTS.md` in your project.** The skill alone is not enough: Codex may see only its name, not when to use it.
+
+   ```text
+   Before you write or run code, install packages, test, build or deploy, run `cognicore lesson check "<what you are about to do>"`.
+   If it prints a lesson, follow it and say which lesson you applied in your final answer.
+   ```
+
+Then start a new chat. If Codex's sandbox stops it from saving a lesson, allow the `cognicore lesson add` command when it asks.
 
 The `cognicore` command is open source (Apache 2.0). The lesson store is one file: [`cognicore/lessons.py`](https://github.com/cognicore-dev/cognicore-env/blob/main/cognicore/lessons.py).
 
@@ -44,7 +65,7 @@ To wipe everything, delete `~/.cognicore/mcp/lessons.db`.
 
 ## Uninstall
 
-Remove the skill in OpenClaw, then:
+Remove the skill in OpenClaw, or delete its `never-twice` folder for Claude Code and Codex (and the lines in `AGENTS.md`), then:
 
 ```bash
 pipx uninstall cognicore-env     # removes the cognicore command; lessons.db stays until you delete it
