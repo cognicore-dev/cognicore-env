@@ -12,10 +12,10 @@ import sys
 import threading
 import time
 import weakref
-from collections import Counter, OrderedDict, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from itertools import islice
+from itertools import count, islice
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -489,11 +489,16 @@ def _mmap_bytes(path: str) -> int:
 # The connection kept from a reopened database's table check (see _schema_known) is closed if the
 # backend has not used it after FIRST_CONN_SECONDS, so a backend made long before its first query
 # does not hold the file open meanwhile (on Windows an open file cannot be deleted or replaced).
-# One thread closes them; it sleeps while there are none.
+# One thread closes them; it sleeps while there are none. They are kept in order of when they are
+# due, not of when they were kept, so one due later (a longer FIRST_CONN_SECONDS at the time) never
+# holds back one due sooner. The clock is bound here: a test that swaps time.monotonic for a fake
+# one does not move this thread's deadlines.
 FIRST_CONN_SECONDS = 1.0
-_first_conns: "deque[tuple[float, weakref.ref]]" = deque()
+_first_conns: "list[tuple[float, int, weakref.ref]]" = []  # a heap of (due, order kept, backend)
+_first_conns_order = count()
 _first_conns_cv = threading.Condition()
 _first_conns_thread: threading.Thread | None = None
+_clock = time.monotonic
 
 
 def _close_unused_first_conns() -> None:
@@ -501,12 +506,11 @@ def _close_unused_first_conns() -> None:
         with _first_conns_cv:
             while not _first_conns:
                 _first_conns_cv.wait()
-            due, ref = _first_conns[0]
-            delay = due - time.monotonic()
+            delay = _first_conns[0][0] - _clock()
             if delay > 0:
                 _first_conns_cv.wait(delay)
                 continue
-            _first_conns.popleft()
+            ref = heapq.heappop(_first_conns)[2]
         backend = ref()
         first = backend.__dict__.pop("_first_conn", None) if backend is not None else None
         if first is not None:  # popped here, so the backend can no longer hand it out
@@ -518,7 +522,7 @@ def _keep_first_conn(backend, conn) -> None:
     global _first_conns_thread
     backend._first_conn = (conn, threading.get_ident())
     with _first_conns_cv:
-        _first_conns.append((time.monotonic() + FIRST_CONN_SECONDS, weakref.ref(backend)))
+        heapq.heappush(_first_conns, (_clock() + FIRST_CONN_SECONDS, next(_first_conns_order), weakref.ref(backend)))
         if _first_conns_thread is None or not _first_conns_thread.is_alive():
             _first_conns_thread = threading.Thread(target=_close_unused_first_conns,
                                                    name="cognicore-idle-conn", daemon=True)
