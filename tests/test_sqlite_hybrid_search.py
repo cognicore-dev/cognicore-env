@@ -777,24 +777,70 @@ def test_connections_read_through_a_memory_map_only_where_it_pays(tmp_path):
     assert sb._mmap_bytes(r"\\fileserver\share\memories.db") == 0  # a network share, on any system
 
 
-def test_an_unused_checking_connection_is_closed_so_the_file_is_not_held_open(tmp_path, monkeypatch):
-    import gc
+def _closed_within(conn, seconds):
+    """Whether a backend's kept connection is closed within *seconds*. The closing thread takes it
+    from the backend before it closes it, so waiting for it to leave the backend is not enough."""
     import time
 
-    monkeypatch.setattr(sb, "FIRST_CONN_SECONDS", 0.05)
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            conn.cursor()  # raises once the connection is closed
+        except sb.sqlite3.ProgrammingError:
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_an_unused_checking_connection_is_closed_so_the_file_is_not_held_open(tmp_path, monkeypatch):
+    import gc
+
+    monkeypatch.setattr(sb, "FIRST_CONN_SECONDS", 0.3)
     path = tmp_path / "idle.db"
     SQLiteMemoryBackend(str(path)).store(MemoryEntry(text="made long before its first query", category="general"))
     gc.collect()
     idle = SQLiteMemoryBackend(str(path))
     first = idle._first_conn[0]
-    deadline = time.monotonic() + 5
-    while "_first_conn" in idle.__dict__ and time.monotonic() < deadline:
-        time.sleep(0.01)
+    assert _closed_within(first, 5)  # taken from the backend, then closed
     assert "_first_conn" not in idle.__dict__
     with pytest.raises(sb.sqlite3.ProgrammingError):
-        first.execute("SELECT 1")  # closed
+        first.execute("SELECT 1")
     path.unlink()  # nothing holds the file, even on Windows, while the backend lives on
     assert not path.exists()
+
+
+def _made(path):
+    import gc
+
+    SQLiteMemoryBackend(str(path)).store(MemoryEntry(text="made before", category="general"))
+    gc.collect()
+    return path
+
+
+def test_a_connection_due_later_does_not_hold_back_one_due_sooner(tmp_path, monkeypatch):
+    """Unused connections are closed in the order they are due, not the order they were kept."""
+    monkeypatch.setattr(sb, "FIRST_CONN_SECONDS", 30.0)
+    late = SQLiteMemoryBackend(str(_made(tmp_path / "late.db")))
+    monkeypatch.setattr(sb, "FIRST_CONN_SECONDS", 0.3)
+    soon = SQLiteMemoryBackend(str(_made(tmp_path / "soon.db")))
+    assert _closed_within(soon._first_conn[0], 5)
+    assert "_first_conn" in late.__dict__  # not due yet
+    late.__dict__.pop("_first_conn")[0].close()
+
+
+def test_a_fake_clock_elsewhere_does_not_move_when_connections_are_closed(tmp_path, monkeypatch):
+    """A test that swaps time.monotonic (as the rate-limit tests do) cannot stall the closing thread."""
+    import time
+
+    real = time.monotonic
+    monkeypatch.setattr(sb, "FIRST_CONN_SECONDS", 0.3)
+    monkeypatch.setattr(time, "monotonic", lambda: real() + 100_000)
+    queued_under_fake_clock = SQLiteMemoryBackend(str(_made(tmp_path / "fake.db")))  # kept alive: the closing
+    first = queued_under_fake_clock._first_conn[0]  # thread holds backends weakly
+    monkeypatch.setattr(time, "monotonic", real)
+    after = SQLiteMemoryBackend(str(_made(tmp_path / "after.db")))
+    second = after._first_conn[0]
+    assert _closed_within(first, 5) and _closed_within(second, 5)
 
 
 def test_vacuum_leaves_no_deleted_text_in_the_file_while_another_connection_maps_it(tmp_path):
