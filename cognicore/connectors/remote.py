@@ -582,7 +582,10 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
     is kept once, a changed value replaces the old one), create (name), invite (team, role: owner|editor|viewer;
     single-use code, 7 days), join (code), list, members (team), set_role (team, member, role), audit (team).
     your_name: shown to teammates. Memory search includes your teams; recall (team, text: query) searches one team.
-    news (team, else all your teams): what teammates shared since your last look.
+    news (team, else all your teams): what teammates and linked tools shared since your last look.
+    link (team, text: a GitHub repo or Figma file URL; owners): returns a webhook URL and secret; merged pull
+    requests, releases, named Figma versions, library publishes and Dev Mode statuses then become team memory.
+    links (team), unlink (team, text: link id; owners).
     Session handoffs: handoff (team, text: id or topic of your saved session, else the latest; copies its
     handoff to the team, secrets redacted), handoffs (team), resume (team, text: a handoff's id or topic, else
     the newest; a teammate's handoff to continue from), unshare (team, text: handoff id)."""
@@ -637,6 +640,23 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
             return _team_hits_text(t, hits, teams) or f"(none in {t['name']})"
         if action == "news":
             return _news_text(teams, teams.news(user, team))
+        if action in ("link", "links", "unlink"):
+            from cognicore.connectors.team_links import KINDS, TeamLinks, hook_url, setup_steps
+
+            links = TeamLinks(teams)
+            if action == "link":
+                if not text.strip():
+                    return "Error: give the GitHub repository or Figma file to link."
+                t, link = links.link(user, team, text)
+                url = hook_url(_public_base(ctx), link["link_id"])
+                return (f"Linked {KINDS[link['kind']]} {link['name']} to {t['name']} (link id {link['link_id']}).\n"
+                        f"{setup_steps(link, url)}\nThe secret is shown only now; unlink and link again for a new one.")
+            if action == "links":
+                t, rows = links.links(user, team)
+                return "\n".join(f"{r['link_id']}  {KINDS[r['kind']]} {r['name']}  last event "
+                                 f"{iso_day(r['last_event']) if r['last_event'] else 'none yet'}"
+                                 for r in rows) or f"Nothing is linked to {t['name']} yet."
+            return f"Unlinked {links.unlink(user, team, text)}."
         if action == "create":
             t = teams.create(user, name, your_name)
             return f"Created team {t['name']} (id {t['team_id']}). You are its owner."
@@ -661,7 +681,7 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
     except TeamError as e:
         return f"Error: {e}"
     return ("Error: action must be share, recall, news, create, invite, join, list, members, set_role, audit, "
-            "handoff, handoffs, resume or unshare.")
+            "link, links, unlink, handoff, handoffs, resume or unshare.")
 
 
 def _team_hits_text(t: dict, hits: list, teams) -> str:
@@ -693,6 +713,8 @@ def _news_text(teams, found: list) -> str:
                  else f"Team {t['name']}: the newest of {total} update(s)"]
         for i in items:
             who, day = names.get(i["by"], i["by"]), iso_day(i["ts"])
+            if who.startswith("link:"):  # a tool that has been unlinked since
+                who = "an unlinked tool"
             if i["kind"] == "fact":
                 text = i["text"] if len(i["text"]) <= 300 else i["text"][:297] + "..."
                 lines.append(f"  - {'[updated] ' if i['updated'] else ''}{text} ({who}, {day}) #{i['ref']}")
@@ -2592,6 +2614,27 @@ async def figma_webhook(request: Request):
         "file":     file_name,
         "entry_id": entry_id,
     }
+
+
+@app.post("/hooks/teams/{link_id}")
+async def team_link_webhook(link_id: str, request: Request):
+    """Webhook deliveries for a team's linked GitHub repository or Figma file (cognicore/connectors/team_links.py).
+
+    No sign-in: each delivery is checked against its link's own secret, and must name the linked
+    repository or file. Only events worth telling the team are kept, in that team's memory only."""
+    from starlette.concurrency import run_in_threadpool
+
+    from cognicore.connectors.team_links import MAX_BODY, LinkRejected, TeamLinks
+
+    size = request.headers.get("content-length", "")
+    if size.isdigit() and int(size) > MAX_BODY:
+        raise HTTPException(status_code=413, detail="Delivery too large.")
+    body = await request.body()
+    headers = {k.lower(): v for k, v in request.headers.items()}
+    try:
+        return await run_in_threadpool(TeamLinks(_teams()).receive, link_id, headers, body)
+    except LinkRejected as e:
+        raise HTTPException(status_code=e.status, detail=str(e)) from None
 
 
 # All tools are registered by now. Optionally keep only some groups (every listed tool

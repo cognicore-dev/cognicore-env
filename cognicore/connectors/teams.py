@@ -22,6 +22,8 @@ Shared facts are merged like personal ones (cognicore.memory.consolidate): a rep
 stored again, and a changed value replaces the old fact, so the team sees one current version
 whoever shared each. Each member's last look at a team is recorded, so they can be shown what
 teammates shared since (``news``); a team can also be searched on its own (``search_team``).
+A team can link its GitHub repository or Figma file (cognicore.connectors.team_links); the
+meaningful events from there are stored as facts shared by ``link:<id>``.
 
 Ids of team memories in recall look like ``team:<team_id>:<entry_id>``.
 """
@@ -85,6 +87,14 @@ class Teams:
                 CREATE INDEX IF NOT EXISTS idx_audit_team ON audit(team_id, ts);
                 CREATE TABLE IF NOT EXISTS seen (
                     team_id TEXT NOT NULL, user_id TEXT NOT NULL, ts REAL NOT NULL, PRIMARY KEY (team_id, user_id));
+                CREATE TABLE IF NOT EXISTS links (
+                    link_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
+                    name TEXT NOT NULL, secret TEXT NOT NULL, created_by TEXT NOT NULL, created REAL NOT NULL,
+                    last_event REAL);
+                CREATE INDEX IF NOT EXISTS idx_links_team ON links(team_id);
+                CREATE TABLE IF NOT EXISTS link_deliveries (
+                    link_id TEXT NOT NULL, team_id TEXT NOT NULL, delivery_id TEXT NOT NULL, ts REAL NOT NULL,
+                    PRIMARY KEY (link_id, delivery_id));
             """)
 
     @contextlib.contextmanager
@@ -250,7 +260,7 @@ class Teams:
         """Delete the team, its members, invites, audit log and shared memory. Owners only."""
         t = self._require(user, team, "owner")
         with self._conn() as conn:
-            for table in ("members", "invites", "audit", "seen", "teams"):
+            for table in ("members", "invites", "audit", "seen", "links", "link_deliveries", "teams"):
                 conn.execute(f"DELETE FROM {table} WHERE team_id = ?", (t["team_id"],))  # nosec B608 - fixed names
         _erase(self._db_path(t["team_id"]))
         return t["name"]
@@ -464,7 +474,12 @@ class Teams:
     def display_names(self, team_id: str) -> Dict[str, str]:
         with self._conn() as conn:
             rows = conn.execute("SELECT user_id, name FROM members WHERE team_id = ?", (team_id,)).fetchall()
-        return {r["user_id"]: (r["name"] or r["user_id"]) for r in rows}
+            links = conn.execute("SELECT link_id, kind, name FROM links WHERE team_id = ?", (team_id,)).fetchall()
+        names = {r["user_id"]: (r["name"] or r["user_id"]) for r in rows}
+        # Facts a linked tool added (cognicore.connectors.team_links) are shared by "link:<id>".
+        names.update({f"link:{r['link_id']}": f"{'GitHub' if r['kind'] == 'github' else 'Figma'} {r['name']}"
+                      for r in links})
+        return names
 
     # --- what teammates shared since your last look ------------------------------------------
 
