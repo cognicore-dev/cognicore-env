@@ -22,8 +22,13 @@ Shared facts are merged like personal ones (cognicore.memory.consolidate): a rep
 stored again, and a changed value replaces the old fact, so the team sees one current version
 whoever shared each. Each member's last look at a team is recorded, so they can be shown what
 teammates shared since (``news``); a team can also be searched on its own (``search_team``).
-A team can link its GitHub repository or Figma file (cognicore.connectors.team_links); the
-meaningful events from there are stored as facts shared by ``link:<id>``.
+A share that replaces a value a teammate set after the sharer's last look is reported as such
+(``over`` in share_facts), so a stale agent does not quietly undo a teammate's change.
+
+A team can link the tools its project lives in (cognicore.connectors.team_links): GitHub, Figma,
+Slack, Linear and Jira; the meaningful events from there are stored as facts shared by
+``link:<id>``. Members can share one of their documents with a team (``share_document``); its
+sections are copied into the team's memory, so the team's recall finds them.
 
 Ids of team memories in recall look like ``team:<team_id>:<entry_id>``.
 """
@@ -50,6 +55,10 @@ MAX_NEWS = 10  # updates listed per team; the rest are counted
 MEMBER_ACTIONS = {"join": "joined", "leave": "left", "remove": "removed"}
 NAME_CHARS = 60
 SESSION_ID = re.compile(r"sess_[0-9]{8}_[0-9]{6}_[0-9a-f]{8}")
+DOC_ID = re.compile(r"[0-9a-f]{12}")
+MAX_TEAM_DOCUMENTS = 200
+# Tools a team can link (cognicore.connectors.team_links), by the kind stored with a link.
+LINK_KINDS = {"github": "GitHub", "figma": "Figma", "slack": "Slack", "linear": "Linear", "jira": "Jira"}
 
 
 class TeamError(ValueError):
@@ -287,13 +296,16 @@ class Teams:
 
         Returns (team, [{"id", "action", "replaces"}], secrets redacted). action is "stored",
         "duplicate" (id is the fact already in team memory; nothing was written) or "updated"
-        (the fact replaces "replaces", which may be a teammate's: a team holds one current version)."""
+        (the fact replaces "replaces", which may be a teammate's: a team holds one current version).
+        An update that replaces a value a teammate shared after the user's last look at the team
+        also has "over": {"by", "text", "ts"} of that value, which the user's agent may not have seen."""
         from cognicore.memory import MemoryEntry, MemoryScope
         from cognicore.memory.consolidate import remember as store_fact
         from cognicore.memory.redact import redact_secrets
 
         t = self._require(user, team, "owner", "editor")
         backend = self.backend(t["team_id"])
+        last_look = self._last_look(t["team_id"], user)
         results, redacted = [], 0
         for text, category in facts:
             clean, n = redact_secrets(text)
@@ -301,7 +313,11 @@ class Teams:
             entry_id, action, replaced = store_fact(backend, MemoryEntry(
                 text=clean, category=category, scope=MemoryScope.GLOBAL, memory_type="semantic",
                 metadata={"shared_by": user, "team_id": t["team_id"]}, source_agent=user))
-            results.append({"id": entry_id, "action": action, "replaces": replaced})
+            result = {"id": entry_id, "action": action, "replaces": replaced}
+            old = backend.get_by_id(str(replaced)) if action == "updated" and replaced else None
+            if old is not None and old.source_agent != user and (old.timestamp or 0) > last_look:
+                result["over"] = {"by": old.source_agent, "text": old.text, "ts": old.timestamp}
+            results.append(result)
         written = [r for r in results if r["action"] != "duplicate"]
         if written:
             replaced = [f"{r['id']} replaces {r['replaces']}" for r in written if r["action"] == "updated"]
@@ -309,6 +325,12 @@ class Teams:
             with self._conn() as conn:
                 self._audit(conn, t["team_id"], user, "share", detail + ("; " + ", ".join(replaced) if replaced else ""))
         return t, results, redacted
+
+    def _last_look(self, team_id: str, user: str) -> float:
+        """When the user last looked at the team's news (0.0 if never)."""
+        with self._conn() as conn:
+            row = conn.execute("SELECT ts FROM seen WHERE team_id = ? AND user_id = ?", (team_id, user)).fetchone()
+        return row["ts"] if row else 0.0
 
     def _search_one(self, t: dict[str, Any], query: str, top_k: int, category: str | None) -> list:
         """[(team, SearchResult)] from one team, an updated fact shown in its current version."""
@@ -471,13 +493,89 @@ class Teams:
             self._audit(conn, t["team_id"], user, "unshare", session_id)
         return handoff["name"] or session_id
 
+    # --- documents ---------------------------------------------------------------------------
+
+    def share_document(self, user: str, team: str, own_backend, doc_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Copy one of the user's documents (from *own_backend*, their own memory) into the team's memory.
+
+        Editors and owners. Secrets are redacted from each section. Returns (team, {"doc_id", "name",
+        "sections", "status": "shared" | "already", "redacted"})."""
+        from cognicore.memory import MemoryEntry, MemoryScope
+        from cognicore.memory import documents as docs
+        from cognicore.memory.redact import redact_secrets
+
+        t = self._require(user, team, "owner", "editor")
+        doc_id = (doc_id or "").strip().lower()
+        if not DOC_ID.fullmatch(doc_id):
+            raise TeamError("Give the id of one of your documents, as the document list shows it.")
+        with contextlib.closing(own_backend._get_conn()) as conn:
+            rows = conn.execute(
+                "SELECT text, category, metadata_json, sequence_id FROM memory_entries WHERE session_id = ? "
+                "AND source_component = ? AND state NOT IN ('archived', 'deleted') ORDER BY sequence_id",
+                (f"doc:{doc_id}", docs.SOURCE)).fetchall()
+        if not rows:
+            raise TeamError(f"No document {doc_id} in your memory.")
+        meta = json.loads(rows[0][2] or "{}")
+        name = str(meta.get("document") or doc_id)
+        team_backend = self.backend(t["team_id"])
+        if docs._existing_sections(team_backend, doc_id):
+            return t, {"doc_id": doc_id, "name": name, "sections": len(rows), "status": "already", "redacted": 0}
+        if len(docs.list_documents(team_backend)) >= MAX_TEAM_DOCUMENTS:
+            raise TeamError(f"{t['name']} already has {MAX_TEAM_DOCUMENTS} documents.")
+        entries, redacted = [], 0
+        for text, category, meta_json, seq in rows:
+            clean, n = redact_secrets(text)
+            redacted += n
+            section_meta = json.loads(meta_json or "{}")
+            section_meta.update({"shared_by": user, "team_id": t["team_id"]})
+            entries.append(MemoryEntry(
+                text=clean, category=category, scope=MemoryScope.GLOBAL, session_id=f"doc:{doc_id}",
+                sequence_id=seq, metadata=section_meta, source_component=docs.SOURCE, source_agent=user,
+                creation_reason="document shared with the team"))
+        team_backend.store_many(entries)
+        with self._conn() as conn:
+            self._audit(conn, t["team_id"], user, "document", f"{doc_id} {name}")
+        return t, {"doc_id": doc_id, "name": name, "sections": len(entries), "status": "shared",
+                   "redacted": redacted}
+
+    def documents(self, user: str, team: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """The team's documents: doc_id, name, sections, pages, added, shared_by. Any member."""
+        from cognicore.memory import documents as docs
+
+        t = self._require(user, team)
+        backend = self.backend(t["team_id"])
+        rows = docs.list_documents(backend)
+        with contextlib.closing(backend._get_conn()) as conn:
+            for r in rows:
+                by = conn.execute("SELECT source_agent FROM memory_entries WHERE session_id = ? LIMIT 1",
+                                  (f"doc:{r['doc_id']}",)).fetchone()
+                r["shared_by"] = by[0] if by else ""
+        return t, rows
+
+    def unshare_document(self, user: str, team: str, doc_id: str) -> str:
+        """Remove a document from the team's memory: owners any, editors those they shared. Returns its name."""
+        from cognicore.memory import documents as docs
+
+        t = self._require(user, team, "owner", "editor")
+        doc_id = (doc_id or "").strip().lower()
+        _, rows = self.documents(user, t["team_id"])
+        doc = next((r for r in rows if r["doc_id"] == doc_id), None)
+        if doc is None:
+            raise TeamError(f"No document {doc_id or '(no id given)'} in {t['name']}.")
+        if t["role"] != "owner" and doc["shared_by"] != user:
+            raise TeamError("Editors can remove only the documents they shared.")
+        docs.remove_document(self.backend(t["team_id"]), doc_id)
+        with self._conn() as conn:
+            self._audit(conn, t["team_id"], user, "unshare_document", f"{doc_id} {doc['name']}")
+        return doc["name"]
+
     def display_names(self, team_id: str) -> Dict[str, str]:
         with self._conn() as conn:
             rows = conn.execute("SELECT user_id, name FROM members WHERE team_id = ?", (team_id,)).fetchall()
             links = conn.execute("SELECT link_id, kind, name FROM links WHERE team_id = ?", (team_id,)).fetchall()
         names = {r["user_id"]: (r["name"] or r["user_id"]) for r in rows}
         # Facts a linked tool added (cognicore.connectors.team_links) are shared by "link:<id>".
-        names.update({f"link:{r['link_id']}": f"{'GitHub' if r['kind'] == 'github' else 'Figma'} {r['name']}"
+        names.update({f"link:{r['link_id']}": f"{LINK_KINDS.get(r['kind'], r['kind'])} {r['name']}"
                       for r in links})
         return names
 
@@ -491,21 +589,36 @@ class Teams:
         items: list[dict[str, Any]] = []
         backend = self.backend(t["team_id"])
         # Shared facts only: a handoff's own rows carry the id of a session in this memory.
+        # Documents' sections are listed once per document, from the audit log, not one by one.
         facts = ("FROM memory_entries WHERE timestamp > ? AND invalidated_by IS NULL AND source_agent != ? "
-                 "AND session_id NOT IN (SELECT session_id FROM sessions)")
+                 "AND session_id NOT IN (SELECT session_id FROM sessions) AND session_id NOT LIKE 'doc:%'")
         with contextlib.closing(backend._get_conn()) as conn:
             total = conn.execute(f"SELECT COUNT(*) {facts}", (since, user)).fetchone()[0]  # nosec B608 - fixed SQL
             rows = conn.execute(f"SELECT entry_id, text, timestamp, source_agent, supersedes {facts} "  # nosec B608
                                 "ORDER BY timestamp DESC LIMIT ?", (since, user, limit)).fetchall()
+            old_ids = [r["supersedes"] for r in rows if r["supersedes"]]
+            marks = ",".join("?" * len(old_ids))  # only placeholders are interpolated
+            sql = f"SELECT entry_id, text FROM memory_entries WHERE entry_id IN ({marks})"  # nosec B608 - placeholders
+            was = dict(conn.execute(sql, old_ids).fetchall()) if old_ids else {}
         items += [{"kind": "fact", "ts": r["timestamp"], "by": r["source_agent"], "text": r["text"],
-                   "ref": f"team:{t['team_id']}:{r['entry_id']}", "updated": bool(r["supersedes"])} for r in rows]
+                   "ref": f"team:{t['team_id']}:{r['entry_id']}", "updated": bool(r["supersedes"]),
+                   "was": was.get(_as_id(r["supersedes"]), "") if r["supersedes"] else ""} for r in rows]
         with self._conn() as conn:
             events = conn.execute("SELECT ts, actor, action, detail FROM audit WHERE team_id = ? AND ts > ? "
-                                  "AND actor != ? AND action IN ('handoff', 'join', 'leave', 'remove') "
+                                  "AND actor != ? AND action IN ('handoff', 'document', 'join', 'leave', 'remove') "
                                   "ORDER BY ts DESC", (t["team_id"], since, user)).fetchall()
         shared = {h["session_id"]: h for h in self._handoff_rows(t["team_id"])} if events else {}
+        from cognicore.memory import documents as docs
+        team_docs = {d["doc_id"] for d in docs.list_documents(backend)} if events else set()
         listed = set()
         for e in events:
+            if e["action"] == "document":  # detail: "<doc id> <name>"
+                doc_id, _, doc_name = (e["detail"] or "").partition(" ")
+                if doc_id in team_docs and doc_id not in listed:  # not removed since
+                    listed.add(doc_id)
+                    items.append({"kind": "document", "ts": e["ts"], "by": e["actor"], "text": doc_name,
+                                  "ref": doc_id, "updated": False})
+                continue
             if e["action"] == "handoff":  # detail: "<stored|updated> <session id>"
                 status, _, session_id = (e["detail"] or "").partition(" ")
                 h = shared.get(session_id)
@@ -521,11 +634,13 @@ class Teams:
         items.sort(key=lambda i: i["ts"], reverse=True)
         return items[:limit], total
 
-    def news(self, user: str, team: str = "", mark: bool = True) -> list[tuple[dict[str, Any], float, list, int]]:
+    def news(self, user: str, team: str = "", mark: bool = True,
+             listed: bool | None = None) -> list[tuple[dict[str, Any], float, list, int]]:
         """What teammates shared since the user last looked: [(team, since, updates, how many)].
 
         One team when *team* is given, else every team the user is in. Since is 0.0 the first time,
-        when the newest are listed. With *mark*, this counts as a look, so they are not listed again."""
+        when the newest are listed. With *mark*, this counts as a look, so they are not listed again.
+        Updates are listed (up to MAX_NEWS) when *listed*, which defaults to *mark*; else only counted."""
         targets = [self._require(user, team)] if (team or "").strip() else self.teams_for(user)
         now = time.time()  # before reading, so nothing shared meanwhile is marked seen unread
         with self._conn() as conn:
@@ -535,7 +650,7 @@ class Teams:
         for t in targets:
             since = seen.get(t["team_id"], 0.0)
             try:
-                items, total = self._updates(t, user, since, MAX_NEWS if mark else 0)
+                items, total = self._updates(t, user, since, MAX_NEWS if (mark if listed is None else listed) else 0)
             except sqlite3.Error:
                 continue
             out.append((t, since, items, total))
@@ -544,6 +659,14 @@ class Teams:
                 conn.executemany("INSERT OR REPLACE INTO seen (team_id, user_id, ts) VALUES (?, ?, ?)",
                                  [(t["team_id"], user, now) for t, *_ in out])
         return out
+
+
+def _as_id(value: Any) -> Any:
+    """A supersedes value as the entry_id column holds it (an integer when it is one)."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return value
 
 
 def _erase(db: Path) -> None:

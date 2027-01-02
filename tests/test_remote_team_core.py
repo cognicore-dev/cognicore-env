@@ -154,7 +154,9 @@ def test_news_shows_an_updated_fact_once_in_its_new_version(acme):
     team("news", CAROL, team="Acme")
     team("share", ALICE, team="Acme", text="Staging runs on port 8100")
     out = team("news", CAROL, team="Acme")
-    assert "[updated] Staging runs on port 8100 (Alice," in out and "8000" not in out
+    # Once, in its new version, with the value it replaced.
+    assert '[updated, was "Staging runs on port 8000"] Staging runs on port 8100 (Alice,' in out
+    assert out.count("8000") == 1
 
 
 def test_news_lists_shared_handoffs_and_people_who_left(acme):

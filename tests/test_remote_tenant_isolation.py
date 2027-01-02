@@ -137,6 +137,47 @@ def test_team_recall_and_news_show_a_team_only_to_its_members():
     assert "salary" not in remote.cognicore_team("recall", _ctx(ALICE), team=team_id, text="private salary review")
 
 
+def test_team_documents_come_only_from_the_sharers_own_memory_and_reach_only_members():
+    """A document id names a document in the signed-in user's own memory: another account's id,
+    even a known one, copies nothing. A shared document is seen by the team's members only."""
+    from cognicore.memory import documents as docs
+
+    alices = docs.add_document(remote.get_backend(_ctx(ALICE)), b"Alice's private contract terms", "terms.md").doc_id
+    remote.cognicore_team("create", _ctx(BOB), name="Bob's team")
+    out = remote.cognicore_team("share_document", _ctx(BOB), team="Bob's team", text=alices)
+    assert out == f"Error: No document {alices} in your memory."
+    assert "No documents" in remote.cognicore_team("documents", _ctx(BOB), team="Bob's team")
+
+    remote.cognicore_team("create", _ctx(ALICE), name="Alice's team")
+    remote.cognicore_team("share_document", _ctx(ALICE), team="Alice's team", text=alices)
+    for action, text in (("documents", ""), ("unshare_document", alices)):
+        assert remote.cognicore_team(action, _ctx(BOB), team="Alice's team", text=text) == \
+            "Error: No team by that name or id among your teams."
+    assert "contract" not in remote.cognicore_team("recall", _ctx(BOB), team="Bob's team", text="contract terms")
+
+
+def test_a_link_secret_page_sets_only_its_own_link_and_only_for_an_owner(monkeypatch):
+    """The page's token names one link and its owner: it cannot set another team's link, and a
+    non-owner's forged token is refused."""
+    from fastapi.testclient import TestClient
+
+    from cognicore.connectors import team_links as tl
+
+    monkeypatch.setenv("COGNICORE_PUBLIC_URL", "https://mcp.example.com")
+    monkeypatch.setenv("COGNICORE_RATE_LIMIT_IP", "0")
+    remote.cognicore_team("create", _ctx(ALICE), name="Alice's team")
+    out = remote.cognicore_team("link", _ctx(ALICE), team="Alice's team", text="slack C0123ABCD")
+    alices_link = out.split("(link id ")[1].split(")")[0]
+    # Bob has no team with that link: a token he signs for it himself is refused at saving.
+    forged = tl.secret_link_token(remote.oauth_server, BOB, alices_link)
+    client = TestClient(remote.app)
+    r = client.put("/hooks/teams/secret", content=b"bobs-secret", headers={tl.SECRET_HEADER: forged})
+    assert r.status_code == 400
+    assert "waiting for its signing secret" in remote.cognicore_team("links", _ctx(ALICE), team="Alice's team")
+    assert remote.cognicore_team("secret", _ctx(BOB), team="Alice's team", text=alices_link) == \
+        "Error: No team by that name or id among your teams."
+
+
 def test_document_upload_link_only_writes_to_its_own_account(monkeypatch):
     """An upload link names one account; it cannot be turned into another account's upload."""
     from fastapi.testclient import TestClient

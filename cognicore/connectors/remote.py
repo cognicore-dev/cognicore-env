@@ -582,10 +582,14 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
     is kept once, a changed value replaces the old one), create (name), invite (team, role: owner|editor|viewer;
     single-use code, 7 days), join (code), list, members (team), set_role (team, member, role), audit (team).
     your_name: shown to teammates. Memory search includes your teams; recall (team, text: query) searches one team.
-    news (team, else all your teams): what teammates and linked tools shared since your last look.
-    link (team, text: a GitHub repo or Figma file URL; owners): returns a webhook URL and secret; merged pull
-    requests, releases, named Figma versions, library publishes and Dev Mode statuses then become team memory.
-    links (team), unlink (team, text: link id; owners).
+    news (team, else all your teams): what teammates and linked tools shared since your last look. A share that
+    replaces a value a teammate set after your last look says so. share_document (team, text: id of one of your
+    documents) copies it to the team's memory; documents (team); unshare_document (team, text: document id).
+    link (team, text: a GitHub repo, Figma file, Slack channel, Linear team or Jira project URL; owners): returns
+    a webhook URL with setup steps; merged pull requests, releases, named Figma versions, library publishes, Dev
+    Mode statuses, pinned or "Decision:" Slack messages and finished Linear or Jira issues become team memory.
+    Slack, Linear and Jira secrets are entered on a single-use page: secret (team, text: link id; owners) gives
+    a new one. links (team), unlink (team, text: link id; owners).
     Session handoffs: handoff (team, text: id or topic of your saved session, else the latest; copies its
     handoff to the team, secrets redacted), handoffs (team), resume (team, text: a handoff's id or topic, else
     the newest; a teammate's handoff to continue from), unshare (team, text: handoff id)."""
@@ -632,7 +636,14 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
                       else f"{ref}{r['id']} replaces {ref}{r['replaces']}"
                       for r in results if r["action"] != "stored"]
             res = f"Shared {len(results)} fact(s) with {t['name']} (ids={refs}{note})"
-            return res + (". " + "; ".join(merged) + "." if merged else "")
+            res += ". " + "; ".join(merged) + "." if merged else ""
+            names = teams.display_names(t["team_id"]) if any("over" in r for r in results) else {}
+            for r in results:
+                if "over" in r:
+                    o = r["over"]
+                    res += (f"\nNote: {ref}{r['id']} replaced a value {names.get(o['by'], o['by'])} shared on "
+                            f"{iso_day(o['ts'])}, after your last look at the team's news: \"{_short(o['text'])}\".")
+            return res
         if action == "recall":
             if not text.strip():
                 return "Error: give the text to search for."
@@ -640,21 +651,52 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
             return _team_hits_text(t, hits, teams) or f"(none in {t['name']})"
         if action == "news":
             return _news_text(teams, teams.news(user, team))
-        if action in ("link", "links", "unlink"):
-            from cognicore.connectors.team_links import KINDS, TeamLinks, hook_url, setup_steps
+        if action == "share_document":
+            t, doc = teams.share_document(user, team, get_backend(ctx), text)
+            if doc["status"] == "already":
+                return f"{t['name']} already has {doc['name']} (id {doc['doc_id']})."
+            note = f"; {doc['redacted']} secret(s) redacted" if doc["redacted"] else ""
+            return (f"Shared {doc['name']} with {t['name']}: {doc['sections']} section(s) (id {doc['doc_id']}{note}). "
+                    "The team's recall now finds it.")
+        if action == "documents":
+            t, rows = teams.documents(user, team)
+            names = teams.display_names(t["team_id"])
+            return "\n".join(f"{d['doc_id']}  {d['name']}  {d['sections']} section(s)  shared by "
+                             f"{names.get(d['shared_by'], d['shared_by'])}, {iso_day(d['added'])}"
+                             for d in rows) or f"No documents shared with {t['name']} yet."
+        if action == "unshare_document":
+            return f"Removed {teams.unshare_document(user, team, text)} from the team's memory."
+        if action in ("link", "links", "unlink", "secret"):
+            from cognicore.connectors import team_links as tl
 
-            links = TeamLinks(teams)
+            links = tl.TeamLinks(teams)
+            base = _public_base(ctx)
+            if action in ("link", "secret") and not base:
+                return "Error: this server cannot tell its public address; set COGNICORE_PUBLIC_URL."
             if action == "link":
                 if not text.strip():
-                    return "Error: give the GitHub repository or Figma file to link."
+                    return "Error: give the repository, file, channel or project to link."
                 t, link = links.link(user, team, text)
-                url = hook_url(_public_base(ctx), link["link_id"])
-                return (f"Linked {KINDS[link['kind']]} {link['name']} to {t['name']} (link id {link['link_id']}).\n"
-                        f"{setup_steps(link, url)}\nThe secret is shown only now; unlink and link again for a new one.")
+            elif action == "secret":
+                t, link = links.owned(user, team, text)
+                if link["kind"] not in tl.OWN_SECRET:
+                    return f"Error: {tl.KINDS[link['kind']]} links use the secret shown when linking."
+            if action in ("link", "secret"):
+                url = tl.hook_url(base, link["link_id"])
+                if link["kind"] in tl.OWN_SECRET:
+                    page = tl.secret_page_url(base, tl.secret_link_token(oauth_server, user, link["link_id"]))
+                    steps = tl.setup_steps(link, url, page)
+                else:
+                    steps = (tl.setup_steps(link, url)
+                             + "\nThe secret is shown only now; unlink and link again for a new one.")
+                head = "Linked" if action == "link" else "Secret page for"
+                what = f"{tl.KINDS[link['kind']]} {link['name']}"
+                return f"{head} {what} in {t['name']} (link id {link['link_id']}).\n{steps}"
             if action == "links":
                 t, rows = links.links(user, team)
-                return "\n".join(f"{r['link_id']}  {KINDS[r['kind']]} {r['name']}  last event "
-                                 f"{iso_day(r['last_event']) if r['last_event'] else 'none yet'}"
+                return "\n".join(f"{r['link_id']}  {tl.KINDS[r['kind']]} {r['name']}  "
+                                 + ("last event " + (iso_day(r["last_event"]) if r["last_event"] else "none yet")
+                                    if r["ready"] else "waiting for its signing secret")
                                  for r in rows) or f"Nothing is linked to {t['name']} yet."
             return f"Unlinked {links.unlink(user, team, text)}."
         if action == "create":
@@ -681,7 +723,13 @@ def cognicore_team(action: str, ctx: Context, team: str = "", text: str = "", ca
     except TeamError as e:
         return f"Error: {e}"
     return ("Error: action must be share, recall, news, create, invite, join, list, members, set_role, audit, "
-            "link, links, unlink, handoff, handoffs, resume or unshare.")
+            "share_document, documents, unshare_document, link, links, unlink, secret, handoff, handoffs, resume "
+            "or unshare.")
+
+
+def _short(text: str, limit: int = 120) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
 def _team_hits_text(t: dict, hits: list, teams) -> str:
@@ -717,7 +765,12 @@ def _news_text(teams, found: list) -> str:
                 who = "an unlinked tool"
             if i["kind"] == "fact":
                 text = i["text"] if len(i["text"]) <= 300 else i["text"][:297] + "..."
-                lines.append(f"  - {'[updated] ' if i['updated'] else ''}{text} ({who}, {day}) #{i['ref']}")
+                was = "[updated] " if i["updated"] else ""
+                if i.get("was"):
+                    was = f'[updated, was "{_short(i["was"], 80)}"] '
+                lines.append(f"  - {was}{text} ({who}, {day}) #{i['ref']}")
+            elif i["kind"] == "document":
+                lines.append(f"  - Document {i['text']} shared ({who}, {day}) id {i['ref']}")
             elif i["kind"] == "handoff":
                 origin = f" from {i['agent']}" if i.get("agent") else ""
                 lines.append(f"  - {'Updated' if i['updated'] else 'New'} handoff '{i['text']}'{origin} "
@@ -2618,10 +2671,10 @@ async def figma_webhook(request: Request):
 
 @app.post("/hooks/teams/{link_id}")
 async def team_link_webhook(link_id: str, request: Request):
-    """Webhook deliveries for a team's linked GitHub repository or Figma file (cognicore/connectors/team_links.py).
+    """Webhook deliveries for a team's linked tool (cognicore/connectors/team_links.py).
 
     No sign-in: each delivery is checked against its link's own secret, and must name the linked
-    repository or file. Only events worth telling the team are kept, in that team's memory only."""
+    target. Only events worth telling the team are kept, in that team's memory only."""
     from starlette.concurrency import run_in_threadpool
 
     from cognicore.connectors.team_links import MAX_BODY, LinkRejected, TeamLinks
@@ -2635,6 +2688,62 @@ async def team_link_webhook(link_id: str, request: Request):
         return await run_in_threadpool(TeamLinks(_teams()).receive, link_id, headers, body)
     except LinkRejected as e:
         raise HTTPException(status_code=e.status, detail=str(e)) from None
+
+
+@app.get("/hooks/teams/secret")
+def team_link_secret_page():
+    """The page a link's single-use secret link opens: paste the tool's signing secret."""
+    from fastapi.responses import HTMLResponse
+
+    from cognicore.connectors.team_links import secret_page
+
+    return HTMLResponse(secret_page(), headers=_UPLOAD_PAGE_HEADERS)
+
+
+@app.put("/hooks/teams/secret")
+async def team_link_secret(request: Request):
+    """Store the signing secret for the link named by a single-use token; only its team's owners get one."""
+    from starlette.concurrency import run_in_threadpool
+
+    from cognicore.connectors import team_links as tl
+    from cognicore.connectors.teams import TeamError
+
+    token = request.headers.get(tl.SECRET_HEADER, "")
+    if not tl.check_secret_token(oauth_server, token):
+        raise HTTPException(status_code=401, detail="This link has expired or is not valid. Ask for a new one.")
+    raw = await request.body()
+    if len(raw) > tl.MAX_SECRET_CHARS * 4:
+        raise HTTPException(status_code=413, detail="That is longer than any signing secret.")
+    claims = tl.use_secret_token(oauth_server, token, str(_data_dir() / "upload_links.db"))
+    if not claims:
+        raise HTTPException(status_code=401, detail="This link was already used. Ask for a new one.")
+    try:
+        link = await run_in_threadpool(tl.TeamLinks(_teams()).set_secret, claims["sub"], claims["link"],
+                                       raw.decode("utf-8", "replace"))
+    except TeamError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
+    return JSONResponse({"status": "saved", "message": f"Saved. {tl.KINDS[link['kind']]} {link['name']} in "
+                         f"{link['team']} now accepts deliveries."}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/sync/team-news")
+def sync_team_news(request: Request, mark: bool = False):
+    """What teammates shared since the signed-in user's last look, for a local agent's session start.
+
+    The team news action's text, for the teams with updates. mark=true counts it as a look.
+    Empty where this server offers no team tools or the user is in no team."""
+    if not request.headers.get("Authorization", "").lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Team news requires an OAuth access token.")
+    user = get_user_id(request)
+    offered = "cognicore_team" in getattr(getattr(mcp, "_tool_manager", None), "_tools", {})
+    if not offered or not (_team_registry is not None or (_data_dir() / "teams.db").exists()):
+        return JSONResponse({"teams": [], "text": ""}, headers={"Cache-Control": "no-store"})
+    teams = _teams()
+    found = teams.news(user, mark=mark, listed=True)
+    counts = [{"team": t["name"], "team_id": t["team_id"], "updates": total} for t, _, _, total in found]
+    fresh = [f for f in found if f[3]]  # only teams with something new
+    text = _news_text(teams, fresh) if fresh else ""
+    return JSONResponse({"teams": counts, "text": text}, headers={"Cache-Control": "no-store"})
 
 
 # All tools are registered by now. Optionally keep only some groups (every listed tool
